@@ -20,6 +20,7 @@ SensorTypeEnum = hlink_ac_ns.enum("SensorType", True)
 
 OUTDOOR_TEMPERATURE = "outdoor_temperature"
 INDOOR_TEMPERATURE = "indoor_temperature"
+AC_TARGET_TEMPERATURE = "ac_target_temperature"
 
 SENSOR_TYPES = {
     INDOOR_TEMPERATURE: sensor.sensor_schema(
@@ -28,6 +29,16 @@ SENSOR_TYPES = {
         accuracy_decimals=0,
         device_class=DEVICE_CLASS_TEMPERATURE,
         state_class=STATE_CLASS_MEASUREMENT,
+    ),
+    # Target temperature actually set on the AC over H-Link. With room compensation it is the shifted target,
+    # while the climate entity shows the target set by the user.
+    AC_TARGET_TEMPERATURE: sensor.sensor_schema(
+        unit_of_measurement=UNIT_CELSIUS,
+        icon=ICON_THERMOMETER,
+        accuracy_decimals=0,
+        device_class=DEVICE_CLASS_TEMPERATURE,
+        state_class=STATE_CLASS_MEASUREMENT,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
     OUTDOOR_TEMPERATURE: sensor.sensor_schema(
         unit_of_measurement=UNIT_CELSIUS,

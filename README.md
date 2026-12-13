@@ -118,6 +118,8 @@ sensor:
       name: Indoor Temperature # Available when the climate reports room temperature
     outdoor_temperature:
       name: Outdoor Temperature # Available only when device is active
+    ac_target_temperature:
+      name: AC Target Temperature # Optional, diagnostic. Target actually set on the AC (shifted by room compensation)
 
 binary_sensor:
   - platform: hlink_ac
@@ -187,6 +189,7 @@ climate:
 Behaviour:
 - Active only in `HEAT` and `COOL` with the AC on. In `DRY`, `FAN_ONLY`, `HEAT_COOL`, with the `AWAY` preset or when the AC is off the target is passed through unchanged.
 - The climate entity shows the target set by the user and the room temperature. The `indoor_temperature` sensor keeps showing the indoor unit reading.
+- The optional diagnostic sensor `ac_target_temperature` (sensor platform `hlink_ac`) shows the target actually set on the AC, i.e. the shifted one.
 - A target changed on the IR remote becomes the new user target.
 - A new target is sent only when the rounded value changes; automatic corrections do not trigger the beeper.
 - If the room sensor is unavailable, the user target is sent unchanged.

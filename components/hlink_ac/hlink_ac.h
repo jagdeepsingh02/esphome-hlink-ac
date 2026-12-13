@@ -333,6 +333,8 @@ struct SendHlinkCmdResult {
 enum class SensorType {
   OUTDOOR_TEMPERATURE = 0,
   INDOOR_TEMPERATURE = 1,
+  // Target temperature actually set on the AC over H-Link (shifted by the room compensation, if enabled)
+  AC_TARGET_TEMPERATURE = 2,
   // Used to count the number of sensors in the enum
   COUNT,
 };
@@ -406,6 +408,7 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   void update_sensor_state_(sensor::Sensor *sensor, float value);
   sensor::Sensor *indoor_temperature_sensor_{nullptr};
   sensor::Sensor *outdoor_temperature_sensor_{nullptr};
+  sensor::Sensor *ac_target_temperature_sensor_{nullptr};
 
  public:
   void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, uint32_t update_interval_ms,

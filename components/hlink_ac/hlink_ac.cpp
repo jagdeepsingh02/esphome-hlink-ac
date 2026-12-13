@@ -706,6 +706,11 @@ void HlinkAc::publish_updates_if_any_() {
     if (should_publish_climate_state) {
       this->publish_state();
     }
+#ifdef USE_SENSOR
+    // Target as read from the AC (NAN when off). Differs from the climate target when room compensation shifts it.
+    this->update_sensor_state_(this->ac_target_temperature_sensor_,
+                               this->hlink_entity_status_.target_temperature.value_or(NAN));
+#endif
   }
 #ifdef USE_SWITCH
   if (this->remote_lock_switch_ != nullptr && this->hlink_entity_status_.remote_control_lock.has_value() &&
@@ -1220,6 +1225,9 @@ void HlinkAc::set_sensor(SensorType type, sensor::Sensor *s) {
     case SensorType::OUTDOOR_TEMPERATURE:
       this->outdoor_temperature_sensor_ = s;
       this->status_.polling_features.push_back(this->make_current_outdoor_temp_request_());
+      break;
+    case SensorType::AC_TARGET_TEMPERATURE:
+      this->ac_target_temperature_sensor_ = s;
       break;
     case SensorType::INDOOR_TEMPERATURE:
       this->indoor_temperature_sensor_ = s;
