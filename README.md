@@ -203,13 +203,25 @@ climate:
       level_hold_time: 3min # Minimum time between two boost level changes (min 30s). Defaults to 3min.
 ```
 
+With the compensation the climate target is the wanted room temperature and is never sent as is, so it may use a fractional step (the AC always gets a whole degree):
+
+```yaml
+climate:
+  - platform: hlink_ac
+    room_temperature_sensor: room_temperature
+    visual:
+      temperature_step:
+        target_temperature: 0.1 # Allowed only with room_temperature_sensor
+        current_temperature: 0.1
+```
+
 Behaviour:
 - Active only in `HEAT` and `COOL` with the AC on. In `DRY`, `FAN_ONLY`, `HEAT_COOL`, with the `AWAY` preset or when the AC is off the target is passed through unchanged.
 - The climate entity shows the target set by the user and the room temperature. The `indoor_temperature` sensor shows the raw indoor unit reading.
 - The optional diagnostic sensor `ac_target_temperature` (sensor platform `hlink_ac`) shows the target actually set on the AC: the gap is `ac_target_temperature - indoor_temperature`.
 - A target changed on the IR remote becomes the new user target.
 - Automatic corrections do not trigger the beeper.
-- If the room sensor is unavailable, the user target is sent unchanged.
+- If the room sensor is unavailable, the user target is sent rounded to a whole degree. A fractional target set in another mode (`DRY`, `HEAT_COOL`) is rounded too.
 - With `remember_target_temperatures`, the user target (not the shifted one) is remembered.
 
 The climate `current_temperature_offset` can also be set from Home Assistant with the number platform (stored on the device; the climate key is the initial value). It applies to the climate current temperature only, when it shows the indoor unit sensor:

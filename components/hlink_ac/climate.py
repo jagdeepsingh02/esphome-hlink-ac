@@ -168,9 +168,12 @@ def validate_visual(config):
             temp_step = config[CONF_VISUAL][CONF_TEMPERATURE_STEP][
                 CONF_TARGET_TEMPERATURE
             ]
-            if temp_step % 1 != 0:
+            # H-Link targets are whole degrees. With the room compensation the climate target is the wanted room
+            # temperature, never sent as is (the AC gets a rounded, compensated target), so it may have decimals.
+            if temp_step % 1 != 0 and CONF_ROOM_TEMPERATURE_SENSOR not in config:
                 raise cv.Invalid(
-                    f"Configured visual temperature step {temp_step} is wrong, it should be a multiple of 1"
+                    f"Configured visual temperature step {temp_step} is wrong, it should be a multiple of 1 "
+                    f"(a fractional step needs {CONF_ROOM_TEMPERATURE_SENSOR})"
                 )
         else:
             config[CONF_VISUAL][CONF_TEMPERATURE_STEP] = {

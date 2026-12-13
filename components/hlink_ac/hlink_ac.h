@@ -95,14 +95,20 @@ inline int8_t next_boost(int8_t current, float error, float boost_threshold, flo
   return current;
 }
 
-// Target to send: AC sensor + boost (boost already signed: negative when cooling), rounded to a whole degree
-// (H-Link targets are integers), kept within desired +- max_offset and the AC range.
+// H-Link targets are whole degrees: round to the nearest one (a desired room target may have decimals).
+inline float hlink_target(float temperature) { return std::round(temperature); }
+
+// Target to send: AC sensor + boost (boost already signed: negative when cooling), rounded to a whole degree,
+// kept within desired +- max_offset (bounds rounded inwards, so a fractional desired target still gives a whole
+// degree inside them) and the AC range.
 inline float compensated_target(float ac_sensor, float boost, float desired, float max_offset) {
   float target = std::round(ac_sensor + boost);
-  if (target > desired + max_offset) {
-    target = desired + max_offset;
-  } else if (target < desired - max_offset) {
-    target = desired - max_offset;
+  const float upper = std::floor(desired + max_offset);
+  const float lower = std::ceil(desired - max_offset);
+  if (target > upper) {
+    target = upper;
+  } else if (target < lower) {
+    target = lower;
   }
   if (target < ROOM_COMPENSATION_TARGET_MIN) {
     target = ROOM_COMPENSATION_TARGET_MIN;

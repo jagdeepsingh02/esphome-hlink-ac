@@ -3,6 +3,7 @@
 namespace esphome::hlink_ac::testing {
 
 using room_compensation::compensated_target;
+using room_compensation::hlink_target;
 using room_compensation::level_for_error;
 using room_compensation::next_boost;
 using room_compensation::ReadingConfirmer;
@@ -99,6 +100,23 @@ TEST(HlinkRoomCompensationTest, TargetIsCappedAroundDesired) {
 TEST(HlinkRoomCompensationTest, TargetIsKeptInAcRange) {
   EXPECT_FLOAT_EQ(compensated_target(32.0f, 1.0f, 30.0f, 6.0f), ROOM_COMPENSATION_TARGET_MAX);
   EXPECT_FLOAT_EQ(compensated_target(15.0f, -1.0f, 17.0f, 6.0f), ROOM_COMPENSATION_TARGET_MIN);
+}
+
+TEST(HlinkRoomCompensationTest, FractionalDesiredKeepsWholeTargetInsideBounds) {
+  // desired 21.5 +- 6: bounds 27.5 / 15.5 rounded inwards to 27 / 16
+  EXPECT_FLOAT_EQ(compensated_target(28.0f, 1.0f, 21.5f, 6.0f), 27.0f);
+  EXPECT_FLOAT_EQ(compensated_target(25.0f, 0.0f, 21.5f, 6.0f), 25.0f);
+  EXPECT_FLOAT_EQ(compensated_target(18.0f, -1.0f, 23.5f, 6.0f), 18.0f);
+  EXPECT_FLOAT_EQ(compensated_target(17.0f, -1.0f, 23.5f, 6.0f), 18.0f);
+}
+
+// ----- hlink_target -----
+
+TEST(HlinkRoomCompensationTest, HlinkTargetRoundsToNearestDegree) {
+  EXPECT_FLOAT_EQ(hlink_target(21.4f), 21.0f);
+  EXPECT_FLOAT_EQ(hlink_target(21.5f), 22.0f);
+  EXPECT_FLOAT_EQ(hlink_target(21.6f), 22.0f);
+  EXPECT_FLOAT_EQ(hlink_target(22.0f), 22.0f);
 }
 
 // ----- ReadingConfirmer -----

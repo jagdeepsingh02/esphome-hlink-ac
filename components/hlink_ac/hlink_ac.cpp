@@ -322,7 +322,7 @@ void HlinkAc::send_compensated_target_(float target, bool silent) {
   auto clear_pending = [this]() { this->compensation_write_pending_ = false; };
   this->enqueue_request_(
       HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::TARGET_TEMP,
-                                     static_cast<uint16_t>(target)),
+                                     static_cast<uint16_t>(room_compensation::hlink_target(target))),
       [this, target](const HlinkResponseFrame &response) {
         this->compensation_write_pending_ = false;
         this->compensation_sent_target_ = target;
@@ -377,9 +377,10 @@ void HlinkAc::update_room_compensation_() {
     // No room reading: fall back to the plain behaviour (the desired target, unchanged).
     this->compensation_boost_ = 0;
     this->compensation_confirmer_.reset();
-    if (sent != desired) {
-      ESP_LOGW(TAG, "Room compensation: no room temperature, sending desired target %.0f", desired);
-      this->send_compensated_target_(desired, true);
+    const float fallback = room_compensation::hlink_target(desired);
+    if (sent != fallback) {
+      ESP_LOGW(TAG, "Room compensation: no room temperature, sending desired target %.1f as %.0f", desired, fallback);
+      this->send_compensated_target_(fallback, true);
     }
     return;
   }
@@ -406,8 +407,9 @@ void HlinkAc::update_room_compensation_() {
   const float target = this->compensation_target_for_(desired, this->compensation_boost_, mode);
   if (changed || target != sent || now - this->compensation_last_log_ms_ >= ROOM_COMPENSATION_LOG_INTERVAL_MS) {
     this->compensation_last_log_ms_ = now;
-    ESP_LOGD(TAG, "Room compensation: room %.1f, AC sensor %.0f, error %.2f, boost %d, target %.0f (sent %.0f)", room,
-             raw, error, this->compensation_boost_, target, sent);
+    ESP_LOGD(TAG,
+             "Room compensation: room %.1f, desired %.1f, AC sensor %.0f, error %.2f, boost %d, target %.0f (sent %.0f)",
+             room, desired, raw, error, this->compensation_boost_, target, sent);
   }
   if (target == sent) {
     this->compensation_confirmer_.reset();
@@ -422,7 +424,7 @@ void HlinkAc::update_room_compensation_() {
       return;
     }
   }
-  ESP_LOGI(TAG, "Room compensation: sending target %.0f (AC sensor %.0f, boost %d, desired %.0f)", target, raw,
+  ESP_LOGI(TAG, "Room compensation: sending target %.0f (AC sensor %.0f, boost %d, desired %.1f)", target, raw,
            this->compensation_boost_, desired);
   this->compensation_confirmer_.reset();
   this->send_compensated_target_(target, true);
@@ -1099,11 +1101,12 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
           room_compensation::level_for_error(error, this->compensation_boost_threshold_,
                                              this->compensation_stop_threshold_, this->compensation_max_boost_);
       target = this->compensation_target_for_(desired, this->compensation_boost_, requested_mode);
-      ESP_LOGI(TAG, "Room compensation: desired %.0f, room %.1f, AC sensor %.0f, boost %d -> target %.0f", desired,
+      ESP_LOGI(TAG, "Room compensation: desired %.1f, room %.1f, AC sensor %.0f, boost %d -> target %.0f", desired,
                room, this->raw_indoor_temperature_.value(), this->compensation_boost_, target);
     } else {
       this->compensation_boost_ = 0;
-      ESP_LOGI(TAG, "Room compensation: desired %.0f, no room temperature -> target %.0f", desired, target);
+      target = room_compensation::hlink_target(desired);
+      ESP_LOGI(TAG, "Room compensation: desired %.1f, no room temperature -> target %.0f", desired, target);
     }
     this->compensation_level_changed_ms_ = this->current_time_ms();
     this->compensation_level_change_allowed_now_ = false;
@@ -1112,7 +1115,8 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
     this->target_temperature = desired;
     this->send_compensated_target_(target, false);
   } else if (call.get_target_temperature().has_value()) {
-    float target_temperature = call.get_target_temperature().value();
+    // H-Link takes whole degrees: a fractional step (allowed with the room compensation) is rounded here
+    float target_temperature = room_compensation::hlink_target(call.get_target_temperature().value());
     uint16_t hlink_target_temperature = static_cast<uint16_t>(target_temperature);
     if (requested_mode == climate::ClimateMode::CLIMATE_MODE_HEAT_COOL) {
       target_temperature = this->clamp_auto_temperature_(target_temperature);
@@ -1551,7 +1555,7 @@ void HlinkAc::enqueue_remembered_target_temperature_(climate::ClimateMode mode) 
   if (stored_target_temperature == nullptr || !stored_target_temperature->has_value()) {
     return;
   }
-  float target_temperature = stored_target_temperature->value();
+  float target_temperature = room_compensation::hlink_target(stored_target_temperature->value());
   uint16_t hlink_target_temperature = static_cast<uint16_t>(target_temperature);
   if (mode == climate::ClimateMode::CLIMATE_MODE_HEAT_COOL) {
     target_temperature = this->clamp_auto_temperature_(target_temperature);
