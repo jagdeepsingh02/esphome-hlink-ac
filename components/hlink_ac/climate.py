@@ -1,7 +1,7 @@
 from esphome import automation
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import climate, uart
+from esphome.components import climate, sensor, uart
 from esphome.components.climate import (
     CONF_CURRENT_TEMPERATURE,
     ClimateMode,
@@ -23,6 +23,7 @@ from esphome.const import (
     CONF_TEMPERATURE_STEP,
     CONF_TARGET_TEMPERATURE,
     CONF_TRIGGER_ID,
+    CONF_UPDATE_INTERVAL,
 )
 
 CODEOWNERS = ["@lumixen"]
@@ -38,6 +39,10 @@ CONF_STATUS_UPDATE_INTERVAL = "status_update_interval"
 CONF_REFERENCE_TEMPERATURE = "reference_temperature"
 CONF_REMEMBER_TARGET_TEMPERATURES = "remember_target_temperatures"
 CONF_CURRENT_TEMPERATURE_OFFSET = "current_temperature_offset"
+CONF_ROOM_TEMPERATURE_SENSOR = "room_temperature_sensor"
+CONF_ROOM_COMPENSATION = "room_compensation"
+CONF_MAX_OFFSET = "max_offset"
+CONF_SMOOTHING = "smoothing"
 CONF_ON_SEND_HLINK_CMD_RESULT = "on_send_hlink_cmd_result"
 
 PROTOCOL_MIN_TEMPERATURE = 16.0
@@ -219,6 +224,26 @@ CONFIG_SCHEMA = cv.All(
                 CONF_CURRENT_TEMPERATURE_OFFSET,
                 default=0.0,
             ): cv.All(cv.float_, cv.Range(min=-10.0, max=10.0)),
+            # Room temperature compensation: the AC regulates on the sensor inside the indoor unit. When a room
+            # sensor is given, the target sent to the AC is shifted by the (smoothed) difference between the two
+            # readings, so that the room - not the indoor unit sensor - reaches the target set by the user.
+            cv.Optional(CONF_ROOM_TEMPERATURE_SENSOR): cv.use_id(sensor.Sensor),
+            cv.Optional(CONF_ROOM_COMPENSATION, default={}): cv.Schema(
+                {
+                    cv.Optional(CONF_MAX_OFFSET, default=6.0): cv.All(
+                        cv.float_, cv.Range(min=0.0, max=10.0)
+                    ),
+                    cv.Optional(
+                        CONF_UPDATE_INTERVAL, default="5min"
+                    ): cv.All(
+                        cv.positive_time_period_milliseconds,
+                        cv.Range(min=cv.TimePeriod(seconds=30)),
+                    ),
+                    cv.Optional(CONF_SMOOTHING, default=0.3): cv.All(
+                        cv.float_, cv.Range(min=0.01, max=1.0)
+                    ),
+                }
+            ),
             cv.Optional(
                 CONF_STATUS_UPDATE_INTERVAL,
                 default="5000",
@@ -261,6 +286,18 @@ async def to_code(config):
     cg.add(var.set_reference_temperature(config[CONF_REFERENCE_TEMPERATURE]))
     cg.add(var.set_remember_target_temperatures(config[CONF_REMEMBER_TARGET_TEMPERATURES]))
     cg.add(var.set_current_temperature_offset(config[CONF_CURRENT_TEMPERATURE_OFFSET]))
+
+    if CONF_ROOM_TEMPERATURE_SENSOR in config:
+        room_sensor = await cg.get_variable(config[CONF_ROOM_TEMPERATURE_SENSOR])
+        compensation = config[CONF_ROOM_COMPENSATION]
+        cg.add(
+            var.set_room_temperature_sensor(
+                room_sensor,
+                compensation[CONF_MAX_OFFSET],
+                compensation[CONF_UPDATE_INTERVAL],
+                compensation[CONF_SMOOTHING],
+            )
+        )
 
     if CONF_SUPPORTED_MODES in config:
         cg.add(var.set_supported_climate_modes(config[CONF_SUPPORTED_MODES]))

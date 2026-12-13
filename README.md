@@ -7,6 +7,7 @@ This ESPHome component is designed to control compatible Hitachi air conditioner
 - [H-link protocol](#h-link-protocol)
 - [Hardware](#hardware)
 - [ESPHome configuration](#esphome-configuration)
+  - [Room temperature compensation](#room-temperature-compensation)
   - [LibreTiny configuration](#libretiny-configuration)
   - [Supported features](#supported-features)
 - [H-link protocol reverse engineering](#h-link-protocol-reverse-engineering)
@@ -156,6 +157,40 @@ climate:
       min_temperature: 16.0
       max_temperature: 28.0
 ```
+
+### Room temperature compensation
+
+The AC regulates on the sensor inside the indoor unit, which is often influenced by the air blown by the unit itself and reads warmer than the room. With `room_temperature_sensor` the component reads the real room temperature from another sensor (for example one in Home Assistant) and shifts the target sent to the AC by the smoothed difference between the two readings:
+
+```
+target sent to the AC = target set by the user + (indoor unit sensor - room sensor)
+```
+
+Example: you want 21°C, the indoor unit sensor reads 25°C while the room is at 21°C, so 25 is sent to the AC. The AC stops heating when its own sensor reaches 25, which is when the room is at 21.
+
+```yaml
+sensor:
+  - platform: homeassistant
+    id: room_temperature
+    entity_id: sensor.bedroom_temperature
+
+climate:
+  - platform: hlink_ac
+    name: "AC"
+    room_temperature_sensor: room_temperature # Optional. Enables the compensation.
+    room_compensation: # Optional, all keys optional
+      max_offset: 6 # Largest shift (°C, 0..10) applied to the target. Defaults to 6.
+      update_interval: 5min # How often the shifted target is recalculated (min 30s). Defaults to 5min.
+      smoothing: 0.3 # Weight of a new difference sample in the moving average (0.01..1). Defaults to 0.3.
+```
+
+Behaviour:
+- Active only in `HEAT` and `COOL` with the AC on. In `DRY`, `FAN_ONLY`, `HEAT_COOL`, with the `AWAY` preset or when the AC is off the target is passed through unchanged.
+- The climate entity shows the target set by the user and the room temperature. The `indoor_temperature` sensor keeps showing the indoor unit reading.
+- A target changed on the IR remote becomes the new user target.
+- A new target is sent only when the rounded value changes; automatic corrections do not trigger the beeper.
+- If the room sensor is unavailable, the user target is sent unchanged.
+- With `remember_target_temperatures`, the user target (not the shifted one) is remembered.
 
 ### LibreTiny configuration
 

@@ -107,10 +107,12 @@ HlinkRequest HlinkAc::make_current_temp_request_() {
             // climate entity, the indoor temperature sensor and the logs all show the same corrected value.
             optional<uint16_t> raw_temperature = response.p_value_as_uint16();
             if (raw_temperature.has_value()) {
+              this->raw_indoor_temperature_ = static_cast<float>(static_cast<int16_t>(raw_temperature.value()));
               this->hlink_entity_status_.current_temperature =
                   static_cast<float>(static_cast<int16_t>(raw_temperature.value())) +
                   this->current_temperature_offset_;
             } else {
+              this->raw_indoor_temperature_.reset();
               this->hlink_entity_status_.current_temperature.reset();
             }
 #ifdef USE_SENSOR
@@ -138,7 +140,7 @@ HlinkRequest HlinkAc::make_fan_mode_request_() {
 
 void HlinkAc::setup() {
   // Version must be bumped when the settings struct layout changes.
-  constexpr uint32_t settings_version = 0x5E6C7A8B;
+  constexpr uint32_t settings_version = 0x5E6C7A8C;
   this->rtc_ = this->make_entity_preference<HlinkAcSettings>(settings_version);
   HlinkAcSettings recovered_settings{};
   auto beeper_enabled = false;
@@ -152,6 +154,16 @@ void HlinkAc::setup() {
         recovered_settings.heat_cool_target_temperature, this->auto_min_temperature_(), this->auto_max_temperature_());
     this->stored_target_temperatures_.dry_target_temperature = this->restore_target_temperature_(
         recovered_settings.dry_target_temperature, PROTOCOL_TARGET_TEMP_MIN, PROTOCOL_TARGET_TEMP_MAX);
+    if (this->has_room_compensation_()) {
+      this->compensation_desired_target_ = this->restore_target_temperature_(
+          recovered_settings.compensation_desired_target, ROOM_COMPENSATION_TARGET_MIN, ROOM_COMPENSATION_TARGET_MAX);
+      this->compensation_sent_target_ = this->restore_target_temperature_(
+          recovered_settings.compensation_sent_target, ROOM_COMPENSATION_TARGET_MIN, ROOM_COMPENSATION_TARGET_MAX);
+      if (!this->compensation_desired_target_.has_value() || !this->compensation_sent_target_.has_value()) {
+        this->compensation_desired_target_.reset();
+        this->compensation_sent_target_.reset();
+      }
+    }
   }
 #ifdef USE_SWITCH
   if (this->beeper_switch_ != nullptr && beeper_enabled != this->beeper_switch_->state) {
@@ -203,6 +215,15 @@ void HlinkAc::dump_config() {
   if (this->current_temperature_offset_ != 0.0f) {
     ESP_LOGCONFIG(TAG, "  Current temperature offset: %.1f", this->current_temperature_offset_);
   }
+  if (this->has_room_compensation_()) {
+    ESP_LOGCONFIG(TAG,
+                  "  Room temperature compensation: max offset %.1f, update interval %lus, smoothing %.2f\n"
+                  "    Desired target: %s, sent target: %s",
+                  this->compensation_max_offset_, this->compensation_update_interval_ms_ / 1000,
+                  this->compensation_smoothing_,
+                  this->format_target_temperature_log_(this->compensation_desired_target_, false).c_str(),
+                  this->format_target_temperature_log_(this->compensation_sent_target_, false).c_str());
+  }
 }
 
 void HlinkAc::set_status_update_interval(uint32_t interval_ms) {
@@ -216,6 +237,122 @@ void HlinkAc::set_reference_temperature(float reference_temperature) {
 void HlinkAc::set_remember_target_temperatures(bool remember) { this->remember_target_temperatures_ = remember; }
 
 void HlinkAc::set_current_temperature_offset(float offset) { this->current_temperature_offset_ = offset; }
+
+#ifdef USE_SENSOR
+void HlinkAc::set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, uint32_t update_interval_ms,
+                                          float smoothing) {
+  this->room_temperature_sensor_ = sensor;
+  this->compensation_max_offset_ = max_offset;
+  this->compensation_update_interval_ms_ = update_interval_ms;
+  this->compensation_smoothing_ = smoothing;
+}
+#endif
+
+bool HlinkAc::has_room_compensation_() const {
+#ifdef USE_SENSOR
+  return this->room_temperature_sensor_ != nullptr;
+#else
+  return false;
+#endif
+}
+
+float HlinkAc::room_temperature_() const {
+#ifdef USE_SENSOR
+  if (this->room_temperature_sensor_ != nullptr && this->room_temperature_sensor_->has_state()) {
+    return this->room_temperature_sensor_->state;
+  }
+#endif
+  return NAN;
+}
+
+bool HlinkAc::is_compensation_eligible_() const {
+  // Only plain HEAT and COOL take an absolute target. AUTO accepts just +-3 around a reference, DRY and FAN have no
+  // real setpoint, and the AWAY preset uses target 10 as a marker.
+  if (!this->hlink_entity_status_.power_state.value_or(false) || !this->hlink_entity_status_.mode.has_value()) {
+    return false;
+  }
+  const climate::ClimateMode mode = this->hlink_entity_status_.mode.value();
+  if (mode != climate::ClimateMode::CLIMATE_MODE_HEAT && mode != climate::ClimateMode::CLIMATE_MODE_COOL) {
+    return false;
+  }
+  const float target = this->hlink_entity_status_.target_temperature.value_or(NAN);
+  return !std::isnan(target) && target >= ROOM_COMPENSATION_TARGET_MIN;
+}
+
+void HlinkAc::reset_room_compensation_() {
+  this->compensation_offset_ = NAN;
+  this->compensation_recompute_now_ = true;
+}
+
+void HlinkAc::send_compensated_target_(float target, bool silent) {
+  if (silent && this->pending_action_requests_.is_empty()) {
+    this->suppress_next_beep_ = true;
+  }
+  this->compensation_write_pending_ = true;
+  auto clear_pending = [this]() { this->compensation_write_pending_ = false; };
+  this->enqueue_request_(
+      HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::TARGET_TEMP,
+                                     static_cast<uint16_t>(target)),
+      [this, target](const HlinkResponseFrame &response) {
+        this->compensation_write_pending_ = false;
+        this->compensation_sent_target_ = target;
+        this->hlink_entity_status_.target_temperature = target;
+        if (this->compensation_desired_target_.has_value()) {
+          this->target_temperature = this->compensation_desired_target_.value();
+        }
+        this->publish_state();
+        this->save_settings_();
+      },
+      clear_pending, clear_pending, clear_pending);
+}
+
+void HlinkAc::update_room_compensation_() {
+  if (!this->has_room_compensation_() || !this->is_compensation_eligible_()) {
+    return;
+  }
+  // Wait until our own write is acknowledged and re-read, otherwise it would look like an external change.
+  if (this->compensation_write_pending_ || !this->pending_action_requests_.is_empty()) {
+    return;
+  }
+  const float reported_target = this->hlink_entity_status_.target_temperature.value();
+  if (!this->compensation_sent_target_.has_value() ||
+      !this->is_nanable_equal_(reported_target, this->compensation_sent_target_.value())) {
+    // The AC target differs from what we sent: it was changed outside the compensation (IR remote, first start,
+    // remembered target restored on power on). Take it as the target the user wants.
+    ESP_LOGI(TAG, "Room compensation: AC target %.0f set externally, using it as desired target", reported_target);
+    this->compensation_desired_target_ = reported_target;
+    this->compensation_sent_target_ = reported_target;
+    this->compensation_recompute_now_ = true;
+    this->save_settings_();
+  }
+  const uint32_t now = this->current_time_ms();
+  if (!this->compensation_recompute_now_ &&
+      now - this->compensation_last_update_ms_ < this->compensation_update_interval_ms_) {
+    return;
+  }
+  this->compensation_recompute_now_ = false;
+  this->compensation_last_update_ms_ = now;
+
+  const float desired = this->compensation_desired_target_.value();
+  const float room = this->room_temperature_();
+  if (std::isnan(room) || !this->raw_indoor_temperature_.has_value()) {
+    // No room reading: fall back to the plain behaviour (send the desired target unchanged).
+    this->compensation_offset_ = NAN;
+  } else {
+    this->compensation_offset_ = room_compensation::smooth_offset(
+        this->compensation_offset_, this->raw_indoor_temperature_.value() - room, this->compensation_smoothing_);
+  }
+  const float target =
+      room_compensation::compensated_target(desired, this->compensation_offset_, this->compensation_max_offset_);
+  ESP_LOGD(TAG, "Room compensation: room %.1f, AC sensor %.0f, offset %.2f, desired %.0f -> target %.0f%s", room,
+           this->raw_indoor_temperature_.value_or(NAN), this->compensation_offset_, desired, target,
+           target == this->compensation_sent_target_.value() ? " (unchanged)" : "");
+  if (target != this->compensation_sent_target_.value()) {
+    ESP_LOGI(TAG, "Room compensation: sending target %.0f (desired %.0f, offset %.2f)", target, desired,
+             this->compensation_offset_);
+    this->send_compensated_target_(target, true);
+  }
+}
 
 void HlinkAc::refresh_non_idle_timeout_(uint32_t non_idle_timeout_limit_ms) {
   this->status_.timeout_counter_started_at_ms = this->current_time_ms();
@@ -431,6 +568,8 @@ void HlinkAc::loop() {
     while (!this->pending_action_requests_.is_empty()) {
       this->pending_action_requests_.dequeue();
     }
+    this->compensation_write_pending_ = false;
+    this->suppress_next_beep_ = false;
     HlinkComponentState next_state =
         this->status_.polling_cycle.is_active() ? this->status_.polling_cycle.dispatch_failure() : IDLE;
     this->status_.reset_state();
@@ -442,12 +581,13 @@ void HlinkAc::loop() {
       this->pending_action_requests_.size() > 0) {
     this->status_.reset_state();
 #ifdef USE_SWITCH
-    // Makes beep sound if beeper switch is available and turned on
-    if (this->beeper_switch_ != nullptr && this->beeper_switch_->state) {
+    // Makes beep sound if beeper switch is available and turned on (not for automatic room compensation writes)
+    if (this->beeper_switch_ != nullptr && this->beeper_switch_->state && !this->suppress_next_beep_) {
       this->enqueue_request_(
           HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::BEEPER, HLINK_BEEP_ACTION));
     }
 #endif
+    this->suppress_next_beep_ = false;
     this->status_.requests_left_to_apply = this->pending_action_requests_.size();
     this->status_.state = APPLY_REQUEST;
     this->refresh_non_idle_timeout_(2000);
@@ -504,6 +644,7 @@ bool HlinkAc::handle_hlink_request_response_(const HlinkRequest &request, const 
 
 void HlinkAc::publish_updates_if_any_() {
   if (this->hlink_entity_status_.has_minimal_hvac_status()) {
+    this->update_room_compensation_();
     bool should_publish_climate_state = false;
     // Mode
     if (this->mode != this->hlink_entity_status_.mode.value()) {
@@ -513,14 +654,24 @@ void HlinkAc::publish_updates_if_any_() {
       }
       should_publish_climate_state = true;
     }
-    // Target Temp
-    if (!is_nanable_equal_(this->target_temperature, this->hlink_entity_status_.target_temperature.value())) {
-      this->target_temperature = this->hlink_entity_status_.target_temperature.value();
+    // Target Temp: with room compensation HA shows the target wanted by the user, not the shifted one sent to the AC
+    float shown_target_temperature = this->hlink_entity_status_.target_temperature.value();
+    if (this->has_room_compensation_() && this->is_compensation_eligible_() &&
+        this->compensation_desired_target_.has_value()) {
+      shown_target_temperature = this->compensation_desired_target_.value();
+    }
+    if (!is_nanable_equal_(this->target_temperature, shown_target_temperature)) {
+      this->target_temperature = shown_target_temperature;
       should_publish_climate_state = true;
     }
-    // Current Temp
-    if (this->current_temperature != this->hlink_entity_status_.current_temperature.value()) {
-      this->current_temperature = this->hlink_entity_status_.current_temperature.value();
+    // Current Temp: with a room sensor HA shows the real room temperature
+    float shown_current_temperature = this->hlink_entity_status_.current_temperature.value();
+    const float room_temperature = this->room_temperature_();
+    if (!std::isnan(room_temperature)) {
+      shown_current_temperature = room_temperature;
+    }
+    if (!is_nanable_equal_(this->current_temperature, shown_current_temperature)) {
+      this->current_temperature = shown_current_temperature;
       should_publish_climate_state = true;
     }
     // Fan Mode
@@ -833,7 +984,25 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
           this->publish_state();
         });
   }
-  if (call.get_target_temperature().has_value()) {
+  if (call.get_mode().has_value() && *call.get_mode() != this->mode) {
+    // The sensor difference is not the same when heating and cooling: start over after a mode change.
+    this->reset_room_compensation_();
+  }
+  if (call.get_target_temperature().has_value() && this->has_room_compensation_() &&
+      (requested_mode == climate::ClimateMode::CLIMATE_MODE_HEAT ||
+       requested_mode == climate::ClimateMode::CLIMATE_MODE_COOL)) {
+    const float desired = call.get_target_temperature().value();
+    this->compensation_desired_target_ = desired;
+    const float room = this->room_temperature_();
+    float offset = this->compensation_offset_;
+    if (std::isnan(offset) && !std::isnan(room) && this->raw_indoor_temperature_.has_value()) {
+      offset = this->raw_indoor_temperature_.value() - room;
+    }
+    const float target = room_compensation::compensated_target(desired, offset, this->compensation_max_offset_);
+    ESP_LOGI(TAG, "Room compensation: desired %.0f -> target %.0f (offset %.2f)", desired, target, offset);
+    this->target_temperature = desired;
+    this->send_compensated_target_(target, false);
+  } else if (call.get_target_temperature().has_value()) {
     float target_temperature = call.get_target_temperature().value();
     uint16_t hlink_target_temperature = static_cast<uint16_t>(target_temperature);
     if (requested_mode == climate::ClimateMode::CLIMATE_MODE_HEAT_COOL) {
@@ -1206,6 +1375,8 @@ void HlinkAc::save_settings_() {
       this->stored_target_temperatures_.cool_target_temperature.value_or(NAN),
       this->stored_target_temperatures_.heat_cool_target_temperature.value_or(NAN),
       this->stored_target_temperatures_.dry_target_temperature.value_or(NAN),
+      this->compensation_desired_target_.value_or(NAN),
+      this->compensation_sent_target_.value_or(NAN),
   };
   if (!this->rtc_.save(&settings)) {
     ESP_LOGW(TAG, "Failed to save settings");
@@ -1226,7 +1397,12 @@ void HlinkAc::capture_target_temperature_from_status_() {
     return;
   }
   const climate::ClimateMode mode = this->hlink_entity_status_.mode.value();
-  const float reported_target_temperature = this->hlink_entity_status_.target_temperature.value();
+  float reported_target_temperature = this->hlink_entity_status_.target_temperature.value();
+  if (this->has_room_compensation_() && this->is_compensation_eligible_() &&
+      this->compensation_desired_target_.has_value()) {
+    // Remember what the user asked for, not the target shifted by the room compensation
+    reported_target_temperature = this->compensation_desired_target_.value();
+  }
   if (mode == climate::ClimateMode::CLIMATE_MODE_HEAT && reported_target_temperature == PROTOCOL_TARGET_TEMP_MIN) {
     // Away (leave home) mode uses target temperature 10 as a marker, don't remember it.
     return;

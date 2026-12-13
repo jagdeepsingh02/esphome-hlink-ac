@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+
 #include "esphome/core/component.h"
 #include "esphome/components/uart/uart.h"
 #include "esphome/components/climate/climate.h"
@@ -36,6 +38,46 @@ constexpr float AUTO_MODE_TARGET_TEMPERATURE_DELTA_MAX = 3.0f;
 constexpr uint32_t MIN_INTERVAL_BETWEEN_REQUESTS = 60;
 
 constexpr uint32_t DEFAULT_STATUS_UPDATE_INTERVAL = 5000;
+
+// Range of targets the compensation is allowed to send (same as the climate visual range).
+constexpr float ROOM_COMPENSATION_TARGET_MIN = 16.0f;
+constexpr float ROOM_COMPENSATION_TARGET_MAX = 32.0f;
+
+// Pure helpers of the room temperature compensation (kept free of component state so they can be unit tested).
+namespace room_compensation {
+
+// Exponential moving average of the (indoor unit sensor - room sensor) difference.
+// A NAN previous value means there is no history yet: the sample is taken as is.
+inline float smooth_offset(float previous, float sample, float smoothing) {
+  if (std::isnan(sample)) {
+    return previous;
+  }
+  if (std::isnan(previous)) {
+    return sample;
+  }
+  return previous + smoothing * (sample - previous);
+}
+
+// Target to send to the AC so that the room reaches `desired`: desired + offset, with the offset limited to
+// [-max_offset; +max_offset], rounded to a whole degree (H-Link targets are integers) and kept in the AC range.
+// A NAN offset (no room reading yet) sends the desired target unchanged.
+inline float compensated_target(float desired, float offset, float max_offset) {
+  float applied_offset = std::isnan(offset) ? 0.0f : offset;
+  if (applied_offset > max_offset) {
+    applied_offset = max_offset;
+  } else if (applied_offset < -max_offset) {
+    applied_offset = -max_offset;
+  }
+  float target = std::round(desired + applied_offset);
+  if (target < ROOM_COMPENSATION_TARGET_MIN) {
+    target = ROOM_COMPENSATION_TARGET_MIN;
+  } else if (target > ROOM_COMPENSATION_TARGET_MAX) {
+    target = ROOM_COMPENSATION_TARGET_MAX;
+  }
+  return target;
+}
+
+}  // namespace room_compensation
 
 enum HlinkComponentState : uint8_t {
   INIT,
@@ -322,6 +364,10 @@ struct HlinkAcSettings {
   float cool_target_temperature;
   float heat_cool_target_temperature;
   float dry_target_temperature;
+  // Room compensation: target wanted by the user and the (shifted) target last sent to the AC. NAN when unused.
+  // Persisted so that after a reboot the shifted target read from the AC is not mistaken for the user's choice.
+  float compensation_desired_target;
+  float compensation_sent_target;
 };
 
 static const uint8_t REQUESTS_QUEUE_SIZE = 16;
@@ -360,6 +406,13 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   void update_sensor_state_(sensor::Sensor *sensor, float value);
   sensor::Sensor *indoor_temperature_sensor_{nullptr};
   sensor::Sensor *outdoor_temperature_sensor_{nullptr};
+
+ public:
+  void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, uint32_t update_interval_ms,
+                                   float smoothing);
+
+ protected:
+  sensor::Sensor *room_temperature_sensor_{nullptr};
 #endif
 #ifdef USE_BINARY_SENSOR
  public:
@@ -415,6 +468,29 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   bool remember_target_temperatures_{false};
   // Correction (in C) added to the indoor temperature reported by the AC
   float current_temperature_offset_{0.0f};
+  // Indoor unit sensor reading without current_temperature_offset (the value the AC regulates on)
+  optional<float> raw_indoor_temperature_;
+  // ----- Room temperature compensation -----
+  float compensation_max_offset_{6.0f};
+  uint32_t compensation_update_interval_ms_{300000};
+  float compensation_smoothing_{0.3f};
+  // Target wanted by the user (shown in HA) and target last sent to the AC (desired + offset)
+  optional<float> compensation_desired_target_;
+  optional<float> compensation_sent_target_;
+  // Smoothed (indoor unit sensor - room sensor) difference; NAN until the first sample
+  float compensation_offset_{NAN};
+  uint32_t compensation_last_update_ms_{0};
+  bool compensation_recompute_now_{true};  // first calculation right after boot
+  // True while a target written by the compensation has not been acknowledged yet
+  bool compensation_write_pending_{false};
+  // Skip the beeper for the next batch of requests (automatic corrections must be silent)
+  bool suppress_next_beep_{false};
+  bool has_room_compensation_() const;
+  float room_temperature_() const;
+  bool is_compensation_eligible_() const;
+  void update_room_compensation_();
+  void send_compensated_target_(float target, bool silent);
+  void reset_room_compensation_();
   StoredTargetTemperatures stored_target_temperatures_;
   CircularRequestsQueue pending_action_requests_;
   ESPPreferenceObject rtc_;
