@@ -102,6 +102,7 @@ climate:
       - BOTH
     reference_temperature: 25 # Optional. Center point (°C) for target temperature in HEAT_COOL (auto) mode. Settable range is ±3°C around this value. Defaults to 25.
     remember_target_temperatures: false # Optional. Defaults to false. Remembers the last target temperature set by the user per mode and writes it back when the AC is turned on.
+    current_temperature_offset: 0 # Optional. Defaults to 0. Correction in °C (-10..10) added to the room temperature reported by the AC (e.g. -3 if the indoor unit sensor reads 3°C warmer than the room). Applied to the climate entity and the indoor_temperature sensor; it does not change how the AC regulates.
 
 switch:
   - platform: hlink_ac

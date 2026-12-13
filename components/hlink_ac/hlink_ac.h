@@ -403,6 +403,7 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   void set_status_update_interval(uint32_t interval_ms);
   void set_reference_temperature(float reference_temperature);
   void set_remember_target_temperatures(bool remember);
+  void set_current_temperature_offset(float offset);
   void send_hlink_cmd(std::string cmd_type, std::string address, optional<std::string> data);
   void add_send_hlink_cmd_result_callback(std::function<void(const SendHlinkCmdResult &)> &&callback);
 
@@ -412,6 +413,8 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   climate::ClimateTraits traits_ = climate::ClimateTraits();
   float reference_temperature_{25.0f};
   bool remember_target_temperatures_{false};
+  // Correction (in C) added to the indoor temperature reported by the AC
+  float current_temperature_offset_{0.0f};
   StoredTargetTemperatures stored_target_temperatures_;
   CircularRequestsQueue pending_action_requests_;
   ESPPreferenceObject rtc_;

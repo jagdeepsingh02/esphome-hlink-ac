@@ -102,7 +102,17 @@ HlinkRequest HlinkAc::make_target_temp_request_() {
 HlinkRequest HlinkAc::make_current_temp_request_() {
   return {{HlinkRequestFrame::Type::MT, {FeatureType::CURRENT_INDOOR_TEMP}},
           [this](const HlinkResponseFrame &response) {
-            this->hlink_entity_status_.current_temperature = response.p_value_as_uint16();
+            // The AC reports the reading of its own sensor in the indoor unit, which usually sits higher than the
+            // occupied zone and reads warmer than the room. Apply the user-configured correction here so that the
+            // climate entity, the indoor temperature sensor and the logs all show the same corrected value.
+            optional<uint16_t> raw_temperature = response.p_value_as_uint16();
+            if (raw_temperature.has_value()) {
+              this->hlink_entity_status_.current_temperature =
+                  static_cast<float>(static_cast<int16_t>(raw_temperature.value())) +
+                  this->current_temperature_offset_;
+            } else {
+              this->hlink_entity_status_.current_temperature.reset();
+            }
 #ifdef USE_SENSOR
             this->update_sensor_state_(this->indoor_temperature_sensor_,
                                        this->hlink_entity_status_.current_temperature.value_or(NAN));
@@ -190,6 +200,9 @@ void HlinkAc::dump_config() {
                     ? this->hlink_entity_status_.remote_control_lock.value() ? "ON" : "OFF"
                     : "N/A");
 #endif
+  if (this->current_temperature_offset_ != 0.0f) {
+    ESP_LOGCONFIG(TAG, "  Current temperature offset: %.1f", this->current_temperature_offset_);
+  }
   this->check_uart_settings(9600, 1, uart::UART_CONFIG_PARITY_ODD, 8);
 }
 
@@ -202,6 +215,8 @@ void HlinkAc::set_reference_temperature(float reference_temperature) {
 }
 
 void HlinkAc::set_remember_target_temperatures(bool remember) { this->remember_target_temperatures_ = remember; }
+
+void HlinkAc::set_current_temperature_offset(float offset) { this->current_temperature_offset_ = offset; }
 
 void HlinkAc::refresh_non_idle_timeout_(uint32_t non_idle_timeout_limit_ms) {
   this->status_.timeout_counter_started_at_ms = this->current_time_ms();

@@ -37,6 +37,7 @@ CONF_HLINK_AC_ID = "hlink_ac_id"
 CONF_STATUS_UPDATE_INTERVAL = "status_update_interval"
 CONF_REFERENCE_TEMPERATURE = "reference_temperature"
 CONF_REMEMBER_TARGET_TEMPERATURES = "remember_target_temperatures"
+CONF_CURRENT_TEMPERATURE_OFFSET = "current_temperature_offset"
 CONF_ON_SEND_HLINK_CMD_RESULT = "on_send_hlink_cmd_result"
 
 PROTOCOL_MIN_TEMPERATURE = 16.0
@@ -215,6 +216,10 @@ CONFIG_SCHEMA = cv.All(
                 default=False,
             ): cv.boolean,
             cv.Optional(
+                CONF_CURRENT_TEMPERATURE_OFFSET,
+                default=0.0,
+            ): cv.All(cv.float_, cv.Range(min=-10.0, max=10.0)),
+            cv.Optional(
                 CONF_STATUS_UPDATE_INTERVAL,
                 default="5000",
             ): cv.All(cv.uint32_t, cv.Range(min=100, max=60000)),
@@ -242,6 +247,7 @@ async def to_code(config):
     cg.add(var.set_status_update_interval(config[CONF_STATUS_UPDATE_INTERVAL]))
     cg.add(var.set_reference_temperature(config[CONF_REFERENCE_TEMPERATURE]))
     cg.add(var.set_remember_target_temperatures(config[CONF_REMEMBER_TARGET_TEMPERATURES]))
+    cg.add(var.set_current_temperature_offset(config[CONF_CURRENT_TEMPERATURE_OFFSET]))
 
     if CONF_SUPPORTED_MODES in config:
         cg.add(var.set_supported_climate_modes(config[CONF_SUPPORTED_MODES]))
