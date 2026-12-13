@@ -1,14 +1,16 @@
 esphome:
   name: test-hlink-ac
-  platform: host
+
+host:
 
 external_components:
   - source:
       type: local
-      path: .
+      path: ../../../components
 
 uart:
   - id: uart_0
+    port: /dev/null
     baud_rate: 9600
     parity: ODD
     stop_bits: 1
