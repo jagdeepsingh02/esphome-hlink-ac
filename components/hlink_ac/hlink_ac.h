@@ -42,33 +42,62 @@ constexpr uint32_t DEFAULT_STATUS_UPDATE_INTERVAL = 5000;
 // Range of targets the compensation is allowed to send (same as the climate visual range).
 constexpr float ROOM_COMPENSATION_TARGET_MIN = 16.0f;
 constexpr float ROOM_COMPENSATION_TARGET_MAX = 32.0f;
+// Room error span between two consecutive boost levels (+1 at deadband, +2 at deadband + 0.7, ...)
+constexpr float ROOM_COMPENSATION_LEVEL_SPAN = 0.7f;
+// Hysteresis on the room error before dropping to a lower boost level
+constexpr float ROOM_COMPENSATION_HYSTERESIS = 0.2f;
+// A new target must stay the same this long before it is sent (the integer AC sensor may flicker 25/26/25)
+constexpr uint32_t ROOM_COMPENSATION_CONFIRM_MS = 60000;
+// Minimum time between two automatic target writes
+constexpr uint32_t ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS = 60000;
 
 // Pure helpers of the room temperature compensation (kept free of component state so they can be unit tested).
+//
+// The inverter AC modulates its compressor on the gap between its target and its own sensor. The compensation
+// therefore drives that gap ("boost"): target = AC sensor + boost, where the boost level is chosen from how far the
+// room is from the desired temperature. Boost 0 means "hold": the target is frozen and the AC regulates by itself.
 namespace room_compensation {
 
-// Exponential moving average of the (indoor unit sensor - room sensor) difference.
-// A NAN previous value means there is no history yet: the sample is taken as is.
-inline float smooth_offset(float previous, float sample, float smoothing) {
-  if (std::isnan(sample)) {
-    return previous;
+// Boost level for a room error without hysteresis. `error` is positive when the room needs the AC to work
+// (below the target when heating, above it when cooling).
+inline int8_t level_for_error(float error, float deadband, int8_t max_boost) {
+  if (std::isnan(error)) {
+    return 0;
   }
-  if (std::isnan(previous)) {
-    return sample;
+  if (error >= deadband) {
+    const int level = 1 + static_cast<int>(std::floor((error - deadband) / ROOM_COMPENSATION_LEVEL_SPAN));
+    return static_cast<int8_t>(level > max_boost ? max_boost : level);
   }
-  return previous + smoothing * (sample - previous);
+  if (error <= -deadband) {
+    return -1;
+  }
+  return 0;
 }
 
-// Target to send to the AC so that the room reaches `desired`: desired + offset, with the offset limited to
-// [-max_offset; +max_offset], rounded to a whole degree (H-Link targets are integers) and kept in the AC range.
-// A NAN offset (no room reading yet) sends the desired target unchanged.
-inline float compensated_target(float desired, float offset, float max_offset) {
-  float applied_offset = std::isnan(offset) ? 0.0f : offset;
-  if (applied_offset > max_offset) {
-    applied_offset = max_offset;
-  } else if (applied_offset < -max_offset) {
-    applied_offset = -max_offset;
+// Next boost level with hysteresis: a higher level is entered as soon as its threshold is reached, a lower level
+// only once the error is `hysteresis` past the threshold. Avoids flapping between two levels.
+inline int8_t next_boost(int8_t current, float error, float deadband, int8_t max_boost,
+                         float hysteresis = ROOM_COMPENSATION_HYSTERESIS) {
+  const int8_t up = level_for_error(error, deadband, max_boost);
+  if (up > current) {
+    return up;
   }
-  float target = std::round(desired + applied_offset);
+  const int8_t down = level_for_error(error + hysteresis, deadband, max_boost);
+  if (down < current) {
+    return down;
+  }
+  return current;
+}
+
+// Target to send: AC sensor + boost (boost already signed: negative when cooling), rounded to a whole degree
+// (H-Link targets are integers), kept within desired +- max_offset and the AC range.
+inline float compensated_target(float ac_sensor, float boost, float desired, float max_offset) {
+  float target = std::round(ac_sensor + boost);
+  if (target > desired + max_offset) {
+    target = desired + max_offset;
+  } else if (target < desired - max_offset) {
+    target = desired - max_offset;
+  }
   if (target < ROOM_COMPENSATION_TARGET_MIN) {
     target = ROOM_COMPENSATION_TARGET_MIN;
   } else if (target > ROOM_COMPENSATION_TARGET_MAX) {
@@ -76,6 +105,36 @@ inline float compensated_target(float desired, float offset, float max_offset) {
   }
   return target;
 }
+
+// Moves `from` towards `to` by at most `max_step`.
+inline float step_towards(float from, float to, float max_step) {
+  if (to > from + max_step) {
+    return from + max_step;
+  }
+  if (to < from - max_step) {
+    return from - max_step;
+  }
+  return to;
+}
+
+// Confirms a value only after it has been seen unchanged for `confirm_ms`.
+class Debouncer {
+ public:
+  // Returns true when `value` has been the candidate for at least `confirm_ms`.
+  bool update(float value, uint32_t now_ms, uint32_t confirm_ms) {
+    if (std::isnan(this->candidate_) || this->candidate_ != value) {
+      this->candidate_ = value;
+      this->since_ms_ = now_ms;
+      return confirm_ms == 0;
+    }
+    return now_ms - this->since_ms_ >= confirm_ms;
+  }
+  void reset() { this->candidate_ = NAN; }
+
+ protected:
+  float candidate_{NAN};
+  uint32_t since_ms_{0};
+};
 
 }  // namespace room_compensation
 
@@ -411,8 +470,8 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   sensor::Sensor *ac_target_temperature_sensor_{nullptr};
 
  public:
-  void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, uint32_t update_interval_ms,
-                                   float smoothing);
+  void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, int max_boost, float deadband,
+                                   uint32_t update_interval_ms, uint32_t level_hold_time_ms);
 
  protected:
   sensor::Sensor *room_temperature_sensor_{nullptr};
@@ -460,6 +519,7 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   void set_reference_temperature(float reference_temperature);
   void set_remember_target_temperatures(bool remember);
   void set_current_temperature_offset(float offset);
+  float get_current_temperature_offset() const { return this->current_temperature_offset_; }
   void send_hlink_cmd(std::string cmd_type, std::string address, optional<std::string> data);
   void add_send_hlink_cmd_result_callback(std::function<void(const SendHlinkCmdResult &)> &&callback);
 
@@ -475,14 +535,21 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   optional<float> raw_indoor_temperature_;
   // ----- Room temperature compensation -----
   float compensation_max_offset_{6.0f};
-  uint32_t compensation_update_interval_ms_{300000};
-  float compensation_smoothing_{0.3f};
-  // Target wanted by the user (shown in HA) and target last sent to the AC (desired + offset)
+  int8_t compensation_max_boost_{2};
+  float compensation_deadband_{0.3f};
+  uint32_t compensation_update_interval_ms_{30000};
+  uint32_t compensation_level_hold_time_ms_{180000};
+  // Target wanted by the user (shown in HA) and target last sent to the AC
   optional<float> compensation_desired_target_;
   optional<float> compensation_sent_target_;
-  // Smoothed (indoor unit sensor - room sensor) difference; NAN until the first sample
-  float compensation_offset_{NAN};
-  uint32_t compensation_last_update_ms_{0};
+  // Current boost level (gap between the target and the AC sensor), 0 = hold
+  int8_t compensation_boost_{0};
+  uint32_t compensation_level_changed_ms_{0};
+  bool compensation_level_change_allowed_now_{true};
+  uint32_t compensation_last_eval_ms_{0};
+  uint32_t compensation_last_write_ms_{0};
+  bool compensation_has_written_{false};
+  room_compensation::Debouncer compensation_debouncer_;
   bool compensation_recompute_now_{true};  // first calculation right after boot
   // True while a target written by the compensation has not been acknowledged yet
   bool compensation_write_pending_{false};
@@ -491,6 +558,8 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   bool has_room_compensation_() const;
   float room_temperature_() const;
   bool is_compensation_eligible_() const;
+  float compensation_room_error_(float room, climate::ClimateMode mode) const;
+  float compensation_target_for_(float desired, int8_t boost, climate::ClimateMode mode) const;
   void update_room_compensation_();
   void send_compensated_target_(float target, bool silent);
   void reset_room_compensation_();

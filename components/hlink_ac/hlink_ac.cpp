@@ -103,8 +103,9 @@ HlinkRequest HlinkAc::make_current_temp_request_() {
   return {{HlinkRequestFrame::Type::MT, {FeatureType::CURRENT_INDOOR_TEMP}},
           [this](const HlinkResponseFrame &response) {
             // The AC reports the reading of its own sensor in the indoor unit, which usually sits higher than the
-            // occupied zone and reads warmer than the room. Apply the user-configured correction here so that the
-            // climate entity, the indoor temperature sensor and the logs all show the same corrected value.
+            // occupied zone and reads warmer than the room. The user-configured correction applies to the climate
+            // current temperature only; the indoor temperature sensor publishes the raw reading, so that it can be
+            // compared with the room temperature and the AC target.
             optional<uint16_t> raw_temperature = response.p_value_as_uint16();
             if (raw_temperature.has_value()) {
               this->raw_indoor_temperature_ = static_cast<float>(static_cast<int16_t>(raw_temperature.value()));
@@ -116,8 +117,7 @@ HlinkRequest HlinkAc::make_current_temp_request_() {
               this->hlink_entity_status_.current_temperature.reset();
             }
 #ifdef USE_SENSOR
-            this->update_sensor_state_(this->indoor_temperature_sensor_,
-                                       this->hlink_entity_status_.current_temperature.value_or(NAN));
+            this->update_sensor_state_(this->indoor_temperature_sensor_, this->raw_indoor_temperature_.value_or(NAN));
 #endif
           }};
 }
@@ -217,10 +217,11 @@ void HlinkAc::dump_config() {
   }
   if (this->has_room_compensation_()) {
     ESP_LOGCONFIG(TAG,
-                  "  Room temperature compensation: max offset %.1f, update interval %lus, smoothing %.2f\n"
+                  "  Room temperature compensation: max offset %.1f, max boost %d, deadband %.2f, update interval "
+                  "%lus, level hold time %lus\n"
                   "    Desired target: %s, sent target: %s",
-                  this->compensation_max_offset_, this->compensation_update_interval_ms_ / 1000,
-                  this->compensation_smoothing_,
+                  this->compensation_max_offset_, this->compensation_max_boost_, this->compensation_deadband_,
+                  this->compensation_update_interval_ms_ / 1000, this->compensation_level_hold_time_ms_ / 1000,
                   this->format_target_temperature_log_(this->compensation_desired_target_, false).c_str(),
                   this->format_target_temperature_log_(this->compensation_sent_target_, false).c_str());
   }
@@ -236,15 +237,27 @@ void HlinkAc::set_reference_temperature(float reference_temperature) {
 
 void HlinkAc::set_remember_target_temperatures(bool remember) { this->remember_target_temperatures_ = remember; }
 
-void HlinkAc::set_current_temperature_offset(float offset) { this->current_temperature_offset_ = offset; }
+void HlinkAc::set_current_temperature_offset(float offset) {
+  this->current_temperature_offset_ = offset;
+  // Apply right away (e.g. when changed from HA) instead of waiting for the next polling cycle
+  if (this->raw_indoor_temperature_.has_value()) {
+    this->hlink_entity_status_.current_temperature = this->raw_indoor_temperature_.value() + offset;
+    if (std::isnan(this->room_temperature_())) {
+      this->current_temperature = this->hlink_entity_status_.current_temperature.value();
+      this->publish_state();
+    }
+  }
+}
 
 #ifdef USE_SENSOR
-void HlinkAc::set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, uint32_t update_interval_ms,
-                                          float smoothing) {
+void HlinkAc::set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, int max_boost, float deadband,
+                                          uint32_t update_interval_ms, uint32_t level_hold_time_ms) {
   this->room_temperature_sensor_ = sensor;
   this->compensation_max_offset_ = max_offset;
+  this->compensation_max_boost_ = static_cast<int8_t>(max_boost);
+  this->compensation_deadband_ = deadband;
   this->compensation_update_interval_ms_ = update_interval_ms;
-  this->compensation_smoothing_ = smoothing;
+  this->compensation_level_hold_time_ms_ = level_hold_time_ms;
 }
 #endif
 
@@ -279,9 +292,23 @@ bool HlinkAc::is_compensation_eligible_() const {
   return !std::isnan(target) && target >= ROOM_COMPENSATION_TARGET_MIN;
 }
 
+float HlinkAc::compensation_room_error_(float room, climate::ClimateMode mode) const {
+  // Positive when the room needs the AC to work: below the target when heating, above it when cooling.
+  const float desired = this->compensation_desired_target_.value_or(NAN);
+  return mode == climate::ClimateMode::CLIMATE_MODE_COOL ? room - desired : desired - room;
+}
+
+float HlinkAc::compensation_target_for_(float desired, int8_t boost, climate::ClimateMode mode) const {
+  const float signed_boost = mode == climate::ClimateMode::CLIMATE_MODE_COOL ? -boost : boost;
+  return room_compensation::compensated_target(this->raw_indoor_temperature_.value(), signed_boost, desired,
+                                               this->compensation_max_offset_);
+}
+
 void HlinkAc::reset_room_compensation_() {
-  this->compensation_offset_ = NAN;
+  this->compensation_boost_ = 0;
+  this->compensation_level_change_allowed_now_ = true;
   this->compensation_recompute_now_ = true;
+  this->compensation_debouncer_.reset();
 }
 
 void HlinkAc::send_compensated_target_(float target, bool silent) {
@@ -289,6 +316,8 @@ void HlinkAc::send_compensated_target_(float target, bool silent) {
     this->suppress_next_beep_ = true;
   }
   this->compensation_write_pending_ = true;
+  this->compensation_last_write_ms_ = this->current_time_ms();
+  this->compensation_has_written_ = true;
   auto clear_pending = [this]() { this->compensation_write_pending_ = false; };
   this->enqueue_request_(
       HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::TARGET_TEMP,
@@ -306,8 +335,17 @@ void HlinkAc::send_compensated_target_(float target, bool silent) {
       clear_pending, clear_pending, clear_pending);
 }
 
+/*
+ * Room temperature compensation, two loops:
+ * - slow loop: the boost level (gap between the target and the AC sensor: +max_boost..+1, 0 = hold, -1) follows the
+ *   room error with hysteresis, changing at most every level_hold_time;
+ * - fast loop: every update_interval the target follows the AC sensor (target = sensor + boost). A new target must be
+ *   stable for ROOM_COMPENSATION_CONFIRM_MS, moves by at most 1 C per write and writes are at least
+ *   ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS apart. In hold (boost 0) the target is frozen and the AC regulates alone.
+ */
 void HlinkAc::update_room_compensation_() {
   if (!this->has_room_compensation_() || !this->is_compensation_eligible_()) {
+    this->compensation_debouncer_.reset();
     return;
   }
   // Wait until our own write is acknowledged and re-read, otherwise it would look like an external change.
@@ -318,40 +356,81 @@ void HlinkAc::update_room_compensation_() {
   if (!this->compensation_sent_target_.has_value() ||
       !this->is_nanable_equal_(reported_target, this->compensation_sent_target_.value())) {
     // The AC target differs from what we sent: it was changed outside the compensation (IR remote, first start,
-    // remembered target restored on power on). Take it as the target the user wants.
+    // remembered target restored on power on). Take it as the target the user wants and start over.
     ESP_LOGI(TAG, "Room compensation: AC target %.0f set externally, using it as desired target", reported_target);
     this->compensation_desired_target_ = reported_target;
     this->compensation_sent_target_ = reported_target;
-    this->compensation_recompute_now_ = true;
+    this->reset_room_compensation_();
     this->save_settings_();
   }
   const uint32_t now = this->current_time_ms();
   if (!this->compensation_recompute_now_ &&
-      now - this->compensation_last_update_ms_ < this->compensation_update_interval_ms_) {
+      now - this->compensation_last_eval_ms_ < this->compensation_update_interval_ms_) {
     return;
   }
+  const bool urgent = this->compensation_recompute_now_;
   this->compensation_recompute_now_ = false;
-  this->compensation_last_update_ms_ = now;
+  this->compensation_last_eval_ms_ = now;
 
+  const climate::ClimateMode mode = this->hlink_entity_status_.mode.value();
   const float desired = this->compensation_desired_target_.value();
+  const float sent = this->compensation_sent_target_.value();
   const float room = this->room_temperature_();
   if (std::isnan(room) || !this->raw_indoor_temperature_.has_value()) {
-    // No room reading: fall back to the plain behaviour (send the desired target unchanged).
-    this->compensation_offset_ = NAN;
-  } else {
-    this->compensation_offset_ = room_compensation::smooth_offset(
-        this->compensation_offset_, this->raw_indoor_temperature_.value() - room, this->compensation_smoothing_);
+    // No room reading: fall back to the plain behaviour (the desired target, unchanged).
+    this->compensation_boost_ = 0;
+    this->compensation_debouncer_.reset();
+    if (sent != desired) {
+      ESP_LOGW(TAG, "Room compensation: no room temperature, sending desired target %.0f", desired);
+      this->send_compensated_target_(desired, true);
+    }
+    return;
   }
-  const float target =
-      room_compensation::compensated_target(desired, this->compensation_offset_, this->compensation_max_offset_);
-  ESP_LOGD(TAG, "Room compensation: room %.1f, AC sensor %.0f, offset %.2f, desired %.0f -> target %.0f%s", room,
-           this->raw_indoor_temperature_.value_or(NAN), this->compensation_offset_, desired, target,
-           target == this->compensation_sent_target_.value() ? " (unchanged)" : "");
-  if (target != this->compensation_sent_target_.value()) {
-    ESP_LOGI(TAG, "Room compensation: sending target %.0f (desired %.0f, offset %.2f)", target, desired,
-             this->compensation_offset_);
-    this->send_compensated_target_(target, true);
+
+  // Slow loop: boost level from the room error
+  const float error = this->compensation_room_error_(room, mode);
+  if (this->compensation_level_change_allowed_now_ ||
+      now - this->compensation_level_changed_ms_ >= this->compensation_level_hold_time_ms_) {
+    const int8_t boost = room_compensation::next_boost(this->compensation_boost_, error, this->compensation_deadband_,
+                                                       this->compensation_max_boost_);
+    if (boost != this->compensation_boost_) {
+      ESP_LOGI(TAG, "Room compensation: room error %.2f, boost %d -> %d", error, this->compensation_boost_, boost);
+      this->compensation_boost_ = boost;
+      this->compensation_level_changed_ms_ = now;
+    }
+    this->compensation_level_change_allowed_now_ = false;
   }
+
+  const float raw = this->raw_indoor_temperature_.value();
+  if (this->compensation_boost_ == 0) {
+    // Hold: freeze the target and let the AC regulate around it.
+    ESP_LOGD(TAG, "Room compensation: room %.1f, AC sensor %.0f, error %.2f, hold at target %.0f", room, raw, error,
+             sent);
+    this->compensation_debouncer_.reset();
+    return;
+  }
+  // Fast loop: target follows the AC sensor
+  const float target = this->compensation_target_for_(desired, this->compensation_boost_, mode);
+  ESP_LOGD(TAG, "Room compensation: room %.1f, AC sensor %.0f, error %.2f, boost %d, target %.0f (sent %.0f)", room,
+           raw, error, this->compensation_boost_, target, sent);
+  if (target == sent) {
+    this->compensation_debouncer_.reset();
+    return;
+  }
+  if (!urgent) {
+    if (!this->compensation_debouncer_.update(target, now, ROOM_COMPENSATION_CONFIRM_MS)) {
+      return;
+    }
+    if (this->compensation_has_written_ &&
+        now - this->compensation_last_write_ms_ < ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS) {
+      return;
+    }
+  }
+  const float next = urgent ? target : room_compensation::step_towards(sent, target, 1.0f);
+  ESP_LOGI(TAG, "Room compensation: sending target %.0f (AC sensor %.0f, boost %d, desired %.0f)", next, raw,
+           this->compensation_boost_, desired);
+  this->compensation_debouncer_.reset();
+  this->send_compensated_target_(next, true);
 }
 
 void HlinkAc::refresh_non_idle_timeout_(uint32_t non_idle_timeout_limit_ms) {
@@ -996,15 +1075,27 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
   if (call.get_target_temperature().has_value() && this->has_room_compensation_() &&
       (requested_mode == climate::ClimateMode::CLIMATE_MODE_HEAT ||
        requested_mode == climate::ClimateMode::CLIMATE_MODE_COOL)) {
+    // New target from HA: decide the boost level right away and send without waiting for the loops.
     const float desired = call.get_target_temperature().value();
     this->compensation_desired_target_ = desired;
+    float target = desired;
     const float room = this->room_temperature_();
-    float offset = this->compensation_offset_;
-    if (std::isnan(offset) && !std::isnan(room) && this->raw_indoor_temperature_.has_value()) {
-      offset = this->raw_indoor_temperature_.value() - room;
+    if (!std::isnan(room) && this->raw_indoor_temperature_.has_value()) {
+      const float error = this->compensation_room_error_(room, requested_mode);
+      this->compensation_boost_ =
+          room_compensation::level_for_error(error, this->compensation_deadband_, this->compensation_max_boost_);
+      target = this->compensation_target_for_(desired, this->compensation_boost_, requested_mode);
+      ESP_LOGI(TAG, "Room compensation: desired %.0f, room %.1f, AC sensor %.0f, boost %d -> target %.0f", desired,
+               room, this->raw_indoor_temperature_.value(), this->compensation_boost_, target);
+    } else {
+      this->compensation_boost_ = 0;
+      ESP_LOGI(TAG, "Room compensation: desired %.0f, no room temperature -> target %.0f", desired, target);
     }
-    const float target = room_compensation::compensated_target(desired, offset, this->compensation_max_offset_);
-    ESP_LOGI(TAG, "Room compensation: desired %.0f -> target %.0f (offset %.2f)", desired, target, offset);
+    this->compensation_level_changed_ms_ = this->current_time_ms();
+    this->compensation_level_change_allowed_now_ = false;
+    this->compensation_recompute_now_ = false;
+    this->compensation_last_eval_ms_ = this->current_time_ms();
+    this->compensation_debouncer_.reset();
     this->target_temperature = desired;
     this->send_compensated_target_(target, false);
   } else if (call.get_target_temperature().has_value()) {
@@ -1231,9 +1322,8 @@ void HlinkAc::set_sensor(SensorType type, sensor::Sensor *s) {
       break;
     case SensorType::INDOOR_TEMPERATURE:
       this->indoor_temperature_sensor_ = s;
-      if (this->hlink_entity_status_.current_temperature.has_value()) {
-        this->update_sensor_state_(this->indoor_temperature_sensor_,
-                                   this->hlink_entity_status_.current_temperature.value());
+      if (this->raw_indoor_temperature_.has_value()) {
+        this->update_sensor_state_(this->indoor_temperature_sensor_, this->raw_indoor_temperature_.value());
       }
       break;
     default:

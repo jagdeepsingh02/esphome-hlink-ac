@@ -42,7 +42,9 @@ CONF_CURRENT_TEMPERATURE_OFFSET = "current_temperature_offset"
 CONF_ROOM_TEMPERATURE_SENSOR = "room_temperature_sensor"
 CONF_ROOM_COMPENSATION = "room_compensation"
 CONF_MAX_OFFSET = "max_offset"
-CONF_SMOOTHING = "smoothing"
+CONF_MAX_BOOST = "max_boost"
+CONF_DEADBAND = "deadband"
+CONF_LEVEL_HOLD_TIME = "level_hold_time"
 CONF_ON_SEND_HLINK_CMD_RESULT = "on_send_hlink_cmd_result"
 
 PROTOCOL_MIN_TEMPERATURE = 16.0
@@ -224,23 +226,37 @@ CONFIG_SCHEMA = cv.All(
                 CONF_CURRENT_TEMPERATURE_OFFSET,
                 default=0.0,
             ): cv.All(cv.float_, cv.Range(min=-10.0, max=10.0)),
-            # Room temperature compensation: the AC regulates on the sensor inside the indoor unit. When a room
-            # sensor is given, the target sent to the AC is shifted by the (smoothed) difference between the two
-            # readings, so that the room - not the indoor unit sensor - reaches the target set by the user.
+            # Room temperature compensation: the inverter AC modulates its compressor on the gap between its target
+            # and the sensor inside the indoor unit. When a room sensor is given, the room error chooses that gap
+            # ("boost") and the target sent to the AC follows the indoor unit sensor: target = sensor + boost.
             cv.Optional(CONF_ROOM_TEMPERATURE_SENSOR): cv.use_id(sensor.Sensor),
             cv.Optional(CONF_ROOM_COMPENSATION, default={}): cv.Schema(
                 {
+                    # The target sent never leaves desired +- max_offset
                     cv.Optional(CONF_MAX_OFFSET, default=6.0): cv.All(
                         cv.float_, cv.Range(min=0.0, max=10.0)
                     ),
+                    # Largest gap given to the AC when the room is far from the target
+                    cv.Optional(CONF_MAX_BOOST, default=2): cv.All(
+                        cv.int_, cv.Range(min=1, max=5)
+                    ),
+                    # Room error band around the target where the target is held (no writes)
+                    cv.Optional(CONF_DEADBAND, default=0.3): cv.All(
+                        cv.float_, cv.Range(min=0.1, max=2.0)
+                    ),
+                    # How often the target follows the indoor unit sensor
                     cv.Optional(
-                        CONF_UPDATE_INTERVAL, default="5min"
+                        CONF_UPDATE_INTERVAL, default="30s"
+                    ): cv.All(
+                        cv.positive_time_period_milliseconds,
+                        cv.Range(min=cv.TimePeriod(seconds=10)),
+                    ),
+                    # Minimum time between two boost level changes
+                    cv.Optional(
+                        CONF_LEVEL_HOLD_TIME, default="3min"
                     ): cv.All(
                         cv.positive_time_period_milliseconds,
                         cv.Range(min=cv.TimePeriod(seconds=30)),
-                    ),
-                    cv.Optional(CONF_SMOOTHING, default=0.3): cv.All(
-                        cv.float_, cv.Range(min=0.01, max=1.0)
                     ),
                 }
             ),
@@ -294,8 +310,10 @@ async def to_code(config):
             var.set_room_temperature_sensor(
                 room_sensor,
                 compensation[CONF_MAX_OFFSET],
+                compensation[CONF_MAX_BOOST],
+                compensation[CONF_DEADBAND],
                 compensation[CONF_UPDATE_INTERVAL],
-                compensation[CONF_SMOOTHING],
+                compensation[CONF_LEVEL_HOLD_TIME],
             )
         )
 

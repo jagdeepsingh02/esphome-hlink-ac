@@ -103,7 +103,7 @@ climate:
       - BOTH
     reference_temperature: 25 # Optional. Center point (°C) for target temperature in HEAT_COOL (auto) mode. Settable range is ±3°C around this value. Defaults to 25.
     remember_target_temperatures: false # Optional. Defaults to false. Remembers the last target temperature set by the user per mode and writes it back when the AC is turned on.
-    current_temperature_offset: 0 # Optional. Defaults to 0. Correction in °C (-10..10) added to the room temperature reported by the AC (e.g. -3 if the indoor unit sensor reads 3°C warmer than the room). Applied to the climate entity and the indoor_temperature sensor; it does not change how the AC regulates.
+    current_temperature_offset: 0 # Optional. Defaults to 0. Correction in °C (-10..10) added to the climate current temperature reported by the AC (e.g. -3 if the indoor unit sensor reads 3°C warmer than the room). The indoor_temperature sensor keeps the raw reading; it does not change how the AC regulates.
 
 switch:
   - platform: hlink_ac
@@ -162,13 +162,26 @@ climate:
 
 ### Room temperature compensation
 
-The AC regulates on the sensor inside the indoor unit, which is often influenced by the air blown by the unit itself and reads warmer than the room. With `room_temperature_sensor` the component reads the real room temperature from another sensor (for example one in Home Assistant) and shifts the target sent to the AC by the smoothed difference between the two readings:
+The AC regulates on the sensor inside the indoor unit, which is often influenced by the air blown by the unit itself and reads warmer than the room. An inverter AC modulates its compressor on the gap between its target and that sensor. With `room_temperature_sensor` the component reads the real room temperature from another sensor (for example one in Home Assistant) and uses the room error to choose that gap ("boost"):
 
 ```
-target sent to the AC = target set by the user + (indoor unit sensor - room sensor)
+room error = target set by the user - room temperature      (sign inverted in COOL)
+
+  error >= deadband + 0.7   -> boost +2   (up to max_boost)
+  error >= deadband         -> boost +1
+  |error| < deadband        -> hold: the target is frozen, the AC regulates by itself
+  error <= -deadband        -> boost -1   (the AC slows down / stops)
+
+target sent to the AC = indoor unit sensor + boost   (within target set by the user +- max_offset)
 ```
 
-Example: you want 21°C, the indoor unit sensor reads 25°C while the room is at 21°C, so 25 is sent to the AC. The AC stops heating when its own sensor reaches 25, which is when the room is at 21.
+The AC never gets a gap larger than `max_boost`, so the compressor works at a moderate power while the room is far from the target, and holds at minimum power once the room is there.
+
+Two loops avoid oscillations:
+- the target follows the indoor unit sensor every `update_interval`; a new value must be stable for 60 s before it is sent, it moves by at most 1°C per command and commands are at least 60 s apart (an indoor sensor flickering 25/26/25 sends nothing);
+- the boost level changes at most every `level_hold_time`, with a 0.2°C hysteresis on the thresholds.
+
+A target set from Home Assistant is applied at once.
 
 ```yaml
 sensor:
@@ -181,19 +194,30 @@ climate:
     name: "AC"
     room_temperature_sensor: room_temperature # Optional. Enables the compensation.
     room_compensation: # Optional, all keys optional
-      max_offset: 6 # Largest shift (°C, 0..10) applied to the target. Defaults to 6.
-      update_interval: 5min # How often the shifted target is recalculated (min 30s). Defaults to 5min.
-      smoothing: 0.3 # Weight of a new difference sample in the moving average (0.01..1). Defaults to 0.3.
+      max_offset: 6 # The target sent never leaves the user target +- max_offset (°C, 0..10). Defaults to 6.
+      max_boost: 2 # Largest gap (°C, 1..5) given to the AC when the room is far from the target. Defaults to 2.
+      deadband: 0.3 # Room error band (°C, 0.1..2) where the target is held. Defaults to 0.3.
+      update_interval: 30s # How often the target follows the indoor unit sensor (min 10s). Defaults to 30s.
+      level_hold_time: 3min # Minimum time between two boost level changes (min 30s). Defaults to 3min.
 ```
 
 Behaviour:
 - Active only in `HEAT` and `COOL` with the AC on. In `DRY`, `FAN_ONLY`, `HEAT_COOL`, with the `AWAY` preset or when the AC is off the target is passed through unchanged.
-- The climate entity shows the target set by the user and the room temperature. The `indoor_temperature` sensor keeps showing the indoor unit reading.
-- The optional diagnostic sensor `ac_target_temperature` (sensor platform `hlink_ac`) shows the target actually set on the AC, i.e. the shifted one.
+- The climate entity shows the target set by the user and the room temperature. The `indoor_temperature` sensor shows the raw indoor unit reading.
+- The optional diagnostic sensor `ac_target_temperature` (sensor platform `hlink_ac`) shows the target actually set on the AC: the gap is `ac_target_temperature - indoor_temperature`.
 - A target changed on the IR remote becomes the new user target.
-- A new target is sent only when the rounded value changes; automatic corrections do not trigger the beeper.
+- Automatic corrections do not trigger the beeper.
 - If the room sensor is unavailable, the user target is sent unchanged.
 - With `remember_target_temperatures`, the user target (not the shifted one) is remembered.
+
+The climate `current_temperature_offset` can also be set from Home Assistant with the number platform (stored on the device; the climate key is the initial value). It applies to the climate current temperature only, when it shows the indoor unit sensor:
+
+```yaml
+number:
+  - platform: hlink_ac
+    current_temperature_offset:
+      name: Current Temperature Offset
+```
 
 ### LibreTiny configuration
 
