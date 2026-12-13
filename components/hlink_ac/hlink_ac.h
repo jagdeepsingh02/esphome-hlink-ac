@@ -42,33 +42,39 @@ constexpr uint32_t DEFAULT_STATUS_UPDATE_INTERVAL = 5000;
 // Range of targets the compensation is allowed to send (same as the climate visual range).
 constexpr float ROOM_COMPENSATION_TARGET_MIN = 16.0f;
 constexpr float ROOM_COMPENSATION_TARGET_MAX = 32.0f;
-// Room error span between two consecutive boost levels (+1 at deadband, +2 at deadband + 0.7, ...)
+// Room error span between two consecutive positive boost levels (+1 at boost_threshold, +2 at boost_threshold + 0.7)
 constexpr float ROOM_COMPENSATION_LEVEL_SPAN = 0.7f;
 // Hysteresis on the room error before dropping to a lower boost level
 constexpr float ROOM_COMPENSATION_HYSTERESIS = 0.2f;
-// A new target must stay the same this long before it is sent (the integer AC sensor may flicker 25/26/25)
-constexpr uint32_t ROOM_COMPENSATION_CONFIRM_MS = 60000;
+// A new target is sent once two consecutive AC sensor readings give it (discards a single bad reading)
+constexpr uint8_t ROOM_COMPENSATION_CONFIRM_READINGS = 2;
 // Minimum time between two automatic target writes
-constexpr uint32_t ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS = 60000;
+constexpr uint32_t ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS = 5000;
+// Debug log of the compensation state at most this often (it is evaluated on every AC sensor reading)
+constexpr uint32_t ROOM_COMPENSATION_LOG_INTERVAL_MS = 30000;
 
 // Pure helpers of the room temperature compensation (kept free of component state so they can be unit tested).
 //
-// The inverter AC modulates its compressor on the gap between its target and its own sensor. The compensation
-// therefore drives that gap ("boost"): target = AC sensor + boost, where the boost level is chosen from how far the
-// room is from the desired temperature. Boost 0 means "hold": the target is frozen and the AC regulates by itself.
+// The inverter AC modulates its compressor on the gap between its target and its own sensor: gap 0 keeps it running at
+// minimum power, +1 drives it near full power, a negative gap stops it within about a minute. The compensation
+// therefore drives that gap ("boost"): target = AC sensor + boost, re-sent within seconds whenever the AC sensor
+// changes, where the boost level is chosen from how far the room is from the desired temperature.
 namespace room_compensation {
 
 // Boost level for a room error without hysteresis. `error` is positive when the room needs the AC to work
 // (below the target when heating, above it when cooling).
-inline int8_t level_for_error(float error, float deadband, int8_t max_boost) {
+//   error >= boost_threshold      -> +1 (+2 from boost_threshold + 0.7, ... up to max_boost)
+//   error <= -stop_threshold      -> -1 (room past the target: let the compressor stop)
+//   otherwise                     ->  0 (compressor at minimum power, no stop)
+inline int8_t level_for_error(float error, float boost_threshold, float stop_threshold, int8_t max_boost) {
   if (std::isnan(error)) {
     return 0;
   }
-  if (error >= deadband) {
-    const int level = 1 + static_cast<int>(std::floor((error - deadband) / ROOM_COMPENSATION_LEVEL_SPAN));
+  if (error >= boost_threshold) {
+    const int level = 1 + static_cast<int>(std::floor((error - boost_threshold) / ROOM_COMPENSATION_LEVEL_SPAN));
     return static_cast<int8_t>(level > max_boost ? max_boost : level);
   }
-  if (error <= -deadband) {
+  if (error <= -stop_threshold) {
     return -1;
   }
   return 0;
@@ -76,13 +82,13 @@ inline int8_t level_for_error(float error, float deadband, int8_t max_boost) {
 
 // Next boost level with hysteresis: a higher level is entered as soon as its threshold is reached, a lower level
 // only once the error is `hysteresis` past the threshold. Avoids flapping between two levels.
-inline int8_t next_boost(int8_t current, float error, float deadband, int8_t max_boost,
+inline int8_t next_boost(int8_t current, float error, float boost_threshold, float stop_threshold, int8_t max_boost,
                          float hysteresis = ROOM_COMPENSATION_HYSTERESIS) {
-  const int8_t up = level_for_error(error, deadband, max_boost);
+  const int8_t up = level_for_error(error, boost_threshold, stop_threshold, max_boost);
   if (up > current) {
     return up;
   }
-  const int8_t down = level_for_error(error + hysteresis, deadband, max_boost);
+  const int8_t down = level_for_error(error + hysteresis, boost_threshold, stop_threshold, max_boost);
   if (down < current) {
     return down;
   }
@@ -106,34 +112,26 @@ inline float compensated_target(float ac_sensor, float boost, float desired, flo
   return target;
 }
 
-// Moves `from` towards `to` by at most `max_step`.
-inline float step_towards(float from, float to, float max_step) {
-  if (to > from + max_step) {
-    return from + max_step;
-  }
-  if (to < from - max_step) {
-    return from - max_step;
-  }
-  return to;
-}
-
-// Confirms a value only after it has been seen unchanged for `confirm_ms`.
-class Debouncer {
+// Confirms a value once it has been seen on `needed` consecutive readings.
+class ReadingConfirmer {
  public:
-  // Returns true when `value` has been the candidate for at least `confirm_ms`.
-  bool update(float value, uint32_t now_ms, uint32_t confirm_ms) {
+  bool update(float value, uint8_t needed) {
     if (std::isnan(this->candidate_) || this->candidate_ != value) {
       this->candidate_ = value;
-      this->since_ms_ = now_ms;
-      return confirm_ms == 0;
+      this->count_ = 1;
+    } else if (this->count_ < 255) {
+      this->count_++;
     }
-    return now_ms - this->since_ms_ >= confirm_ms;
+    return this->count_ >= needed;
   }
-  void reset() { this->candidate_ = NAN; }
+  void reset() {
+    this->candidate_ = NAN;
+    this->count_ = 0;
+  }
 
  protected:
   float candidate_{NAN};
-  uint32_t since_ms_{0};
+  uint8_t count_{0};
 };
 
 }  // namespace room_compensation
@@ -470,8 +468,8 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   sensor::Sensor *ac_target_temperature_sensor_{nullptr};
 
  public:
-  void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, int max_boost, float deadband,
-                                   uint32_t update_interval_ms, uint32_t level_hold_time_ms);
+  void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, int max_boost, float boost_threshold,
+                                   float stop_threshold, uint32_t level_hold_time_ms);
 
  protected:
   sensor::Sensor *room_temperature_sensor_{nullptr};
@@ -535,22 +533,24 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   optional<float> raw_indoor_temperature_;
   // ----- Room temperature compensation -----
   float compensation_max_offset_{6.0f};
-  int8_t compensation_max_boost_{2};
-  float compensation_deadband_{0.3f};
-  uint32_t compensation_update_interval_ms_{30000};
+  int8_t compensation_max_boost_{1};
+  float compensation_boost_threshold_{1.0f};
+  float compensation_stop_threshold_{0.2f};
   uint32_t compensation_level_hold_time_ms_{180000};
   // Target wanted by the user (shown in HA) and target last sent to the AC
   optional<float> compensation_desired_target_;
   optional<float> compensation_sent_target_;
-  // Current boost level (gap between the target and the AC sensor), 0 = hold
+  // Current boost level (gap between the target and the AC sensor), 0 = compressor at minimum power
   int8_t compensation_boost_{0};
   uint32_t compensation_level_changed_ms_{0};
   bool compensation_level_change_allowed_now_{true};
-  uint32_t compensation_last_eval_ms_{0};
+  uint32_t compensation_last_log_ms_{0};
   uint32_t compensation_last_write_ms_{0};
   bool compensation_has_written_{false};
-  room_compensation::Debouncer compensation_debouncer_;
+  room_compensation::ReadingConfirmer compensation_confirmer_;
   bool compensation_recompute_now_{true};  // first calculation right after boot
+  // Set by every AC sensor reading: the compensation is evaluated right after it
+  bool compensation_new_reading_{false};
   // True while a target written by the compensation has not been acknowledged yet
   bool compensation_write_pending_{false};
   // Skip the beeper for the next batch of requests (automatic corrections must be silent)

@@ -23,7 +23,6 @@ from esphome.const import (
     CONF_TEMPERATURE_STEP,
     CONF_TARGET_TEMPERATURE,
     CONF_TRIGGER_ID,
-    CONF_UPDATE_INTERVAL,
 )
 
 CODEOWNERS = ["@lumixen"]
@@ -43,7 +42,8 @@ CONF_ROOM_TEMPERATURE_SENSOR = "room_temperature_sensor"
 CONF_ROOM_COMPENSATION = "room_compensation"
 CONF_MAX_OFFSET = "max_offset"
 CONF_MAX_BOOST = "max_boost"
-CONF_DEADBAND = "deadband"
+CONF_BOOST_THRESHOLD = "boost_threshold"
+CONF_STOP_THRESHOLD = "stop_threshold"
 CONF_LEVEL_HOLD_TIME = "level_hold_time"
 CONF_ON_SEND_HLINK_CMD_RESULT = "on_send_hlink_cmd_result"
 
@@ -228,7 +228,8 @@ CONFIG_SCHEMA = cv.All(
             ): cv.All(cv.float_, cv.Range(min=-10.0, max=10.0)),
             # Room temperature compensation: the inverter AC modulates its compressor on the gap between its target
             # and the sensor inside the indoor unit. When a room sensor is given, the room error chooses that gap
-            # ("boost") and the target sent to the AC follows the indoor unit sensor: target = sensor + boost.
+            # ("boost") and the target sent to the AC follows the indoor unit sensor within seconds:
+            # target = sensor + boost. Gap 0 keeps the compressor at minimum power, +1 near full power.
             cv.Optional(CONF_ROOM_TEMPERATURE_SENSOR): cv.use_id(sensor.Sensor),
             cv.Optional(CONF_ROOM_COMPENSATION, default={}): cv.Schema(
                 {
@@ -237,19 +238,16 @@ CONFIG_SCHEMA = cv.All(
                         cv.float_, cv.Range(min=0.0, max=10.0)
                     ),
                     # Largest gap given to the AC when the room is far from the target
-                    cv.Optional(CONF_MAX_BOOST, default=2): cv.All(
+                    cv.Optional(CONF_MAX_BOOST, default=1): cv.All(
                         cv.int_, cv.Range(min=1, max=5)
                     ),
-                    # Room error band around the target where the target is held (no writes)
-                    cv.Optional(CONF_DEADBAND, default=0.3): cv.All(
-                        cv.float_, cv.Range(min=0.1, max=2.0)
+                    # Room error (degrees short of the target) from which the gap becomes +1
+                    cv.Optional(CONF_BOOST_THRESHOLD, default=1.0): cv.All(
+                        cv.float_, cv.Range(min=0.1, max=3.0)
                     ),
-                    # How often the target follows the indoor unit sensor
-                    cv.Optional(
-                        CONF_UPDATE_INTERVAL, default="30s"
-                    ): cv.All(
-                        cv.positive_time_period_milliseconds,
-                        cv.Range(min=cv.TimePeriod(seconds=10)),
+                    # Room error (degrees past the target) from which the gap becomes -1 and the compressor stops
+                    cv.Optional(CONF_STOP_THRESHOLD, default=0.2): cv.All(
+                        cv.float_, cv.Range(min=0.0, max=2.0)
                     ),
                     # Minimum time between two boost level changes
                     cv.Optional(
@@ -311,8 +309,8 @@ async def to_code(config):
                 room_sensor,
                 compensation[CONF_MAX_OFFSET],
                 compensation[CONF_MAX_BOOST],
-                compensation[CONF_DEADBAND],
-                compensation[CONF_UPDATE_INTERVAL],
+                compensation[CONF_BOOST_THRESHOLD],
+                compensation[CONF_STOP_THRESHOLD],
                 compensation[CONF_LEVEL_HOLD_TIME],
             )
         )

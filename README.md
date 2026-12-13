@@ -167,19 +167,20 @@ The AC regulates on the sensor inside the indoor unit, which is often influenced
 ```
 room error = target set by the user - room temperature      (sign inverted in COOL)
 
-  error >= deadband + 0.7   -> boost +2   (up to max_boost)
-  error >= deadband         -> boost +1
-  |error| < deadband        -> hold: the target is frozen, the AC regulates by itself
-  error <= -deadband        -> boost -1   (the AC slows down / stops)
+  error >= boost_threshold          -> boost +1   (+2 from boost_threshold + 0.7, ... up to max_boost)
+  -stop_threshold < error < boost_threshold
+                                    -> boost  0   (the compressor runs at minimum power, without stopping)
+  error <= -stop_threshold          -> boost -1   (the room is past the target: the compressor stops)
 
 target sent to the AC = indoor unit sensor + boost   (within target set by the user +- max_offset)
 ```
 
-The AC never gets a gap larger than `max_boost`, so the compressor works at a moderate power while the room is far from the target, and holds at minimum power once the room is there.
-
-Two loops avoid oscillations:
-- the target follows the indoor unit sensor every `update_interval`; a new value must be stable for 60 s before it is sent, it moves by at most 1°C per command and commands are at least 60 s apart (an indoor sensor flickering 25/26/25 sends nothing);
+On a Hitachi inverter the compressor reacts to the gap within about 10 s: a gap of 0 keeps it at minimum power, +1 drives it near full power, a negative gap stops it within about a minute (and a stop costs 2.5-3 min of anti-cycle pause). So the target follows the indoor unit sensor within seconds:
+- with a room sensor, the indoor unit sensor is re-read between every other polled feature (about every 0.3 s instead of once per polling cycle);
+- the target is evaluated on every reading and sent once two consecutive readings agree on it, with commands at least 5 s apart;
 - the boost level changes at most every `level_hold_time`, with a 0.2°C hysteresis on the thresholds.
+
+H-Link reports the indoor unit sensor in whole degrees, after the AC itself has seen the change: this is why the gap never goes negative while the room is near the target.
 
 A target set from Home Assistant is applied at once.
 
@@ -192,12 +193,13 @@ sensor:
 climate:
   - platform: hlink_ac
     name: "AC"
+    status_update_interval: 500 # A short pause between polling cycles helps the compensation
     room_temperature_sensor: room_temperature # Optional. Enables the compensation.
     room_compensation: # Optional, all keys optional
       max_offset: 6 # The target sent never leaves the user target +- max_offset (°C, 0..10). Defaults to 6.
-      max_boost: 2 # Largest gap (°C, 1..5) given to the AC when the room is far from the target. Defaults to 2.
-      deadband: 0.3 # Room error band (°C, 0.1..2) where the target is held. Defaults to 0.3.
-      update_interval: 30s # How often the target follows the indoor unit sensor (min 10s). Defaults to 30s.
+      max_boost: 1 # Largest gap (°C, 1..5) given to the AC when the room is far from the target. Defaults to 1.
+      boost_threshold: 1.0 # Room error (°C short of the target, 0.1..3) from which the gap is +1. Defaults to 1.0.
+      stop_threshold: 0.2 # Room error (°C past the target, 0..2) from which the gap is -1. Defaults to 0.2.
       level_hold_time: 3min # Minimum time between two boost level changes (min 30s). Defaults to 3min.
 ```
 
