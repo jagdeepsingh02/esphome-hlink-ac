@@ -203,7 +203,6 @@ void HlinkAc::dump_config() {
   if (this->current_temperature_offset_ != 0.0f) {
     ESP_LOGCONFIG(TAG, "  Current temperature offset: %.1f", this->current_temperature_offset_);
   }
-  this->check_uart_settings(9600, 1, uart::UART_CONFIG_PARITY_ODD, 8);
 }
 
 void HlinkAc::set_status_update_interval(uint32_t interval_ms) {

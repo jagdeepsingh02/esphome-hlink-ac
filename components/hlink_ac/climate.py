@@ -238,6 +238,19 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
+# H-Link requires 9600 8O1 on a bus with both TX and RX. Validated at config time
+# (replaces the deprecated runtime UARTDevice::check_uart_settings()).
+FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
+    "hlink_ac",
+    baud_rate=9600,
+    require_tx=True,
+    require_rx=True,
+    data_bits=8,
+    parity="ODD",
+    stop_bits=1,
+)
+
+
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
