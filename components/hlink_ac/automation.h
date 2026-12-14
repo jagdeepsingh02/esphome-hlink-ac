@@ -23,7 +23,8 @@ template<typename... Ts> class HlinkAcProbe : public Action<Ts...>, public Paren
  public:
   TEMPLATABLE_VALUE(std::string, request)
 
-  void play(Ts... x) override { this->parent_->probe(this->request_.value(x...)); }
+  // const Ts &... as in esphome Action: the text set_action passes the new value (std::string)
+  void play(const Ts &...x) override { this->parent_->probe(this->request_.value(x...)); }
 };
 
 template<typename... Ts> class ResetAirFilterCleanWarning : public Action<Ts...>, public Parented<HlinkAc> {
