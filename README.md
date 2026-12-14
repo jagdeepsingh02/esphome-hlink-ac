@@ -170,9 +170,10 @@ room error = target set by the user - room temperature      (sign inverted in CO
   error >= boost_threshold          -> boost +1   (+2 from boost_threshold + 0.7, ... up to max_boost)
   -stop_threshold < error < boost_threshold
                                     -> boost  0   (the compressor runs at minimum power, without stopping)
-  error <= -stop_threshold          -> boost -1   (the room is past the target: the compressor stops)
+  error <= -stop_threshold          -> stop level (the room is past the target: the compressor stops)
 
 target sent to the AC = indoor unit sensor + boost   (within target set by the user +- max_offset)
+                        indoor unit sensor - stop_gap at the stop level
 ```
 
 On a Hitachi inverter the compressor reacts to the gap within about 10 s: a gap of 0 keeps it at minimum power, +1 drives it near full power, a negative gap stops it within about a minute (and a stop costs 2.5-3 min of anti-cycle pause). So the target follows the indoor unit sensor within seconds:
@@ -181,6 +182,8 @@ On a Hitachi inverter the compressor reacts to the gap within about 10 s: a gap 
 - the boost level changes at most every `level_hold_time`, with a 0.2°C hysteresis on the thresholds.
 
 H-Link reports the indoor unit sensor in whole degrees, after the AC itself has seen the change: this is why the gap never goes negative while the room is near the target.
+
+The stop level sends the sensor minus `stop_gap` (default 2). The Hitachi service manuals stop the indoor unit ("thermo-off") when its sensor passes the target by a fixed offset, about 1°C. A reported 26 means 25.5-26.4, so a target of 25 (gap 1) does not always get past that point, while 24 (gap 2) always does.
 
 A target set from Home Assistant is applied at once.
 
@@ -201,6 +204,13 @@ climate:
       boost_threshold: 1.0 # Room error (°C short of the target, 0.1..3) from which the gap is +1. Defaults to 1.0.
       stop_threshold: 0.2 # Room error (°C past the target, 0..2) from which the gap is -1. Defaults to 0.2.
       level_hold_time: 3min # Minimum time between two boost level changes (min 30s). Defaults to 3min.
+      stop_gap: 2 # Distance (°C, 1..3) below (HEAT) / above (COOL) the indoor unit sensor at the stop level. Defaults to 2.
+      # Power off, enabled by the switch below (see "Power off past the target")
+      power_off_threshold: 0.5 # Room past the target by this much (°C, 0.1..3)... Defaults to 0.5.
+      power_off_delay: 10min # ...for this long at the stop level switches the AC off (min 1min). Defaults to 10min.
+      power_on_threshold: 0.0 # Back on when the room is within this of the target (°C, 0..2, below power_off_threshold). Defaults to 0.
+      power_off_min_time: 5min # Minimum time switched off (min 3min). Defaults to 5min.
+      power_off_placeholder: true # Write a placeholder target before switching off, to recognise the IR remote. Defaults to true.
 ```
 
 With the compensation the climate target is the wanted room temperature and is never sent as is, so it may use a fractional step (the AC always gets a whole degree):
@@ -231,6 +241,30 @@ number:
   - platform: hlink_ac
     current_temperature_offset:
       name: Current Temperature Offset
+    compensation_stop_gap: # Optional. Sets stop_gap from Home Assistant (1..3, stored on the device)
+      name: Compensation Stop Gap
+```
+
+#### Power off past the target
+
+In a multi-split the outdoor unit keeps feeding some hot gas to an indoor unit that has stopped at its target (its expansion valve stays slightly open) and the indoor fan keeps running, so in mild weather the room may stay past the target even at the stop level. The optional switch `compensation_power_off` (off by default, state restored after a reboot) lets the compensation switch the AC off:
+
+- after `power_off_delay` at the stop level with the room still `power_off_threshold` past the target, the AC is switched off (silently);
+- it is switched back on, with the target the compensation would send, when the room is back within `power_on_threshold` of the target and the AC has been off for at least `power_off_min_time`;
+- meanwhile Home Assistant keeps showing the mode (`HEAT`/`COOL`), the user target and the action `idle`. A target set from Home Assistant is kept for the power on;
+- a mode chosen in Home Assistant, turning the switch off (the AC is switched back on) or a restart while it is off (restored) are all handled.
+
+The IR remote sends its whole state (mode, fan, target, swing) with every key. Before switching off the compensation writes a placeholder target (30°C in `HEAT`, 18°C in `COOL`), then watches those values on every polling cycle while the AC is off:
+- the AC is switched on with the remote: the compensation goes on as usual, with the remote target as the user target;
+- any remote key while it is off (also "off"): the user wants it off. The compensation leaves it off and Home Assistant shows `OFF`.
+
+Set `power_off_placeholder: false` if your AC does not keep a target written while it is on and then switched off: the remote is then recognised only when it changes one of the values.
+
+```yaml
+switch:
+  - platform: hlink_ac
+    compensation_power_off:
+      name: Compensation Power Off
 ```
 
 ### LibreTiny configuration
@@ -341,6 +375,34 @@ button:
       then:
         - text_sensor.hlink_ac.stop_debug_discovery:
             id: debug_discovery_sensor
+```
+
+### Register probe
+
+The `climate.hlink_ac.probe` action reads a list of addresses (read only, `MT` frames), at most one read per second and only while the bus is idle, so it does not delay the status polling or the commands. The results go to the `probe` text sensor (`0007=OK 0040`, `0008=NG`, `0202=TIMEOUT`) and to the log.
+
+The request is a list of up to 16 four-digit hex addresses separated by commas, semicolons or spaces, with an optional `@seconds` to repeat the list (at least 5 s); `stop` cancels it. For example `0007,0008,0202@10` reads the three addresses every 10 seconds. It does not run while `debug_discovery` is scanning.
+
+```yaml
+climate:
+  - platform: hlink_ac
+    id: hitachi_ac
+
+text_sensor:
+  - platform: hlink_ac
+    probe:
+      name: H-Link Probe
+
+text:
+  - platform: template
+    name: H-Link Probe Request
+    mode: text
+    optimistic: true
+    max_length: 100
+    set_action:
+      - climate.hlink_ac.probe:
+          id: hitachi_ac
+          request: !lambda return x;
 ```
 
 ### Actions and triggers

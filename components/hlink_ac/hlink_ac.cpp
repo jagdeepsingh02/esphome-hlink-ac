@@ -65,6 +65,8 @@ HlinkRequest HlinkAc::make_mode_request_() {
 HlinkRequest HlinkAc::make_target_temp_request_() {
   return {
       {HlinkRequestFrame::Type::MT, {FeatureType::TARGET_TEMP}}, [this](const HlinkResponseFrame &response) {
+        // Kept also while the AC is off: the room compensation watches it to recognise the IR remote
+        this->hlink_entity_status_.raw_target_temperature = response.p_value_as_uint16();
         if (this->hlink_entity_status_.power_state.has_value() && !this->hlink_entity_status_.power_state.value()) {
           this->hlink_entity_status_.target_temperature = NAN;
           return;
@@ -125,6 +127,7 @@ HlinkRequest HlinkAc::make_current_temp_request_() {
 
 HlinkRequest HlinkAc::make_fan_mode_request_() {
   return {{HlinkRequestFrame::Type::MT, {FeatureType::FAN_MODE}}, [this](const HlinkResponseFrame &response) {
+            this->hlink_entity_status_.raw_fan_mode = response.p_value_as_uint16();
             if (response.p_value_as_uint16() == HLINK_FAN_AUTO) {
               this->hlink_entity_status_.fan_mode = esphome::climate::ClimateFanMode::CLIMATE_FAN_AUTO;
             } else if (response.p_value_as_uint16() == HLINK_FAN_HIGH) {
@@ -141,11 +144,32 @@ HlinkRequest HlinkAc::make_fan_mode_request_() {
 
 void HlinkAc::setup() {
   // Version must be bumped when the settings struct layout changes.
-  constexpr uint32_t settings_version = 0x5E6C7A8C;
+  constexpr uint32_t settings_version = 0x5E6C7A8D;
+  // Previous layout (HlinkAcSettingsV1), migrated once so that the desired room target survives the update
+  constexpr uint32_t settings_version_v1 = 0x5E6C7A8C;
   this->rtc_ = this->make_entity_preference<HlinkAcSettings>(settings_version);
   HlinkAcSettings recovered_settings{};
   auto beeper_enabled = false;
-  if (this->rtc_.load(&recovered_settings)) {
+  bool settings_loaded = this->rtc_.load(&recovered_settings);
+  if (!settings_loaded) {
+    HlinkAcSettingsV1 settings_v1{};
+    ESPPreferenceObject rtc_v1 = this->make_entity_preference<HlinkAcSettingsV1>(settings_version_v1);
+    if (rtc_v1.load(&settings_v1)) {
+      recovered_settings = {settings_v1.beeper_enabled,
+                            settings_v1.heat_target_temperature,
+                            settings_v1.cool_target_temperature,
+                            settings_v1.heat_cool_target_temperature,
+                            settings_v1.dry_target_temperature,
+                            settings_v1.compensation_desired_target,
+                            settings_v1.compensation_sent_target,
+                            0,
+                            0,
+                            NAN};
+      settings_loaded = true;
+      ESP_LOGI(TAG, "Migrated the stored settings to the new layout");
+    }
+  }
+  if (settings_loaded) {
     beeper_enabled = recovered_settings.beeper_enabled;
     this->stored_target_temperatures_.heat_target_temperature = this->restore_target_temperature_(
         recovered_settings.heat_target_temperature, PROTOCOL_TARGET_TEMP_MIN, PROTOCOL_TARGET_TEMP_MAX);
@@ -163,6 +187,19 @@ void HlinkAc::setup() {
       if (!this->compensation_desired_target_.has_value() || !this->compensation_sent_target_.has_value()) {
         this->compensation_desired_target_.reset();
         this->compensation_sent_target_.reset();
+      } else if (recovered_settings.compensation_paused == 1) {
+        // The compensation had switched the AC off before the restart: keep it off until the room needs it, unless
+        // the IR remote was used meanwhile (checked on the first polling cycle).
+        this->compensation_paused_ = true;
+        this->compensation_pause_mode_ = recovered_settings.compensation_pause_mode == 1
+                                             ? climate::ClimateMode::CLIMATE_MODE_COOL
+                                             : climate::ClimateMode::CLIMATE_MODE_HEAT;
+        this->compensation_placeholder_ =
+            this->restore_target_temperature_(recovered_settings.compensation_pause_placeholder,
+                                              ROOM_COMPENSATION_TARGET_MIN, ROOM_COMPENSATION_TARGET_MAX);
+        this->compensation_paused_at_ms_ = this->current_time_ms();
+        this->compensation_pause_restored_ = true;
+        this->compensation_pause_snapshot_pending_ = true;
       }
     }
   }
@@ -225,6 +262,15 @@ void HlinkAc::dump_config() {
                   this->compensation_stop_threshold_, this->compensation_level_hold_time_ms_ / 1000,
                   this->format_target_temperature_log_(this->compensation_desired_target_, false).c_str(),
                   this->format_target_temperature_log_(this->compensation_sent_target_, false).c_str());
+    ESP_LOGCONFIG(TAG,
+                  "    Stop gap: %u\n"
+                  "    Power off: %s (past the target by %.2f for %lus, back on within %.2f after at least %lus, "
+                  "placeholder %s)%s",
+                  this->compensation_stop_gap_, this->compensation_power_off_enabled_ ? "enabled" : "disabled",
+                  this->compensation_power_off_threshold_, this->compensation_power_off_delay_ms_ / 1000,
+                  this->compensation_power_on_threshold_, this->compensation_power_off_min_time_ms_ / 1000,
+                  this->compensation_use_placeholder_ ? "on" : "off",
+                  this->compensation_paused_ ? ", AC kept off now" : "");
   }
 }
 
@@ -261,6 +307,42 @@ void HlinkAc::set_room_temperature_sensor(sensor::Sensor *sensor, float max_offs
   this->compensation_level_hold_time_ms_ = level_hold_time_ms;
 }
 #endif
+
+void HlinkAc::set_compensation_power_off(float power_off_threshold, float power_on_threshold,
+                                         uint32_t power_off_delay_ms, uint32_t power_off_min_time_ms,
+                                         bool placeholder) {
+  this->compensation_power_off_threshold_ = power_off_threshold;
+  this->compensation_power_on_threshold_ = power_on_threshold;
+  this->compensation_power_off_delay_ms_ = power_off_delay_ms;
+  this->compensation_power_off_min_time_ms_ = power_off_min_time_ms;
+  this->compensation_use_placeholder_ = placeholder;
+}
+
+void HlinkAc::set_compensation_stop_gap(uint8_t stop_gap) {
+  if (stop_gap < ROOM_COMPENSATION_MIN_STOP_GAP) {
+    stop_gap = ROOM_COMPENSATION_MIN_STOP_GAP;
+  } else if (stop_gap > ROOM_COMPENSATION_MAX_STOP_GAP) {
+    stop_gap = ROOM_COMPENSATION_MAX_STOP_GAP;
+  }
+  if (stop_gap == this->compensation_stop_gap_) {
+    return;
+  }
+  ESP_LOGI(TAG, "Room compensation: stop gap %u -> %u", this->compensation_stop_gap_, stop_gap);
+  this->compensation_stop_gap_ = stop_gap;
+  // Apply at the next AC sensor reading, without waiting for two confirming readings
+  this->compensation_recompute_now_ = true;
+}
+
+void HlinkAc::set_compensation_power_off_enabled(bool enabled) {
+  if (enabled != this->compensation_power_off_enabled_) {
+    ESP_LOGI(TAG, "Room compensation: power off %s", enabled ? "enabled" : "disabled");
+  }
+  this->compensation_power_off_enabled_ = enabled;
+  if (!enabled && this->compensation_paused_) {
+    // Give the AC back at the next polling cycle
+    this->compensation_pause_resume_requested_ = true;
+  }
+}
 
 bool HlinkAc::has_room_compensation_() const {
 #ifdef USE_SENSOR
@@ -300,13 +382,15 @@ float HlinkAc::compensation_room_error_(float room, climate::ClimateMode mode) c
 }
 
 float HlinkAc::compensation_target_for_(float desired, int8_t boost, climate::ClimateMode mode) const {
-  const float signed_boost = mode == climate::ClimateMode::CLIMATE_MODE_COOL ? -boost : boost;
+  const int8_t gap = room_compensation::gap_for_level(boost, this->compensation_stop_gap_);
+  const float signed_boost = mode == climate::ClimateMode::CLIMATE_MODE_COOL ? -gap : gap;
   return room_compensation::compensated_target(this->raw_indoor_temperature_.value(), signed_boost, desired,
                                                this->compensation_max_offset_);
 }
 
 void HlinkAc::reset_room_compensation_() {
   this->compensation_boost_ = 0;
+  this->compensation_stop_level_since_ms_.reset();
   this->compensation_level_change_allowed_now_ = true;
   this->compensation_recompute_now_ = true;
   this->compensation_confirmer_.reset();
@@ -326,6 +410,7 @@ void HlinkAc::send_compensated_target_(float target, bool silent) {
       [this, target](const HlinkResponseFrame &response) {
         this->compensation_write_pending_ = false;
         this->compensation_sent_target_ = target;
+        this->compensation_placeholder_.reset();
         this->hlink_entity_status_.target_temperature = target;
         if (this->compensation_desired_target_.has_value()) {
           this->target_temperature = this->compensation_desired_target_.value();
@@ -357,13 +442,23 @@ void HlinkAc::update_room_compensation_() {
   const float reported_target = this->hlink_entity_status_.target_temperature.value();
   if (!this->compensation_sent_target_.has_value() ||
       !this->is_nanable_equal_(reported_target, this->compensation_sent_target_.value())) {
-    // The AC target differs from what we sent: it was changed outside the compensation (IR remote, first start,
-    // remembered target restored on power on). Take it as the target the user wants and start over.
-    ESP_LOGI(TAG, "Room compensation: AC target %.0f set externally, using it as desired target", reported_target);
-    this->compensation_desired_target_ = reported_target;
-    this->compensation_sent_target_ = reported_target;
-    this->reset_room_compensation_();
-    this->save_settings_();
+    if (this->compensation_placeholder_.has_value() && this->compensation_desired_target_.has_value() &&
+        reported_target == this->compensation_placeholder_.value()) {
+      // Switched back on (from HA) while the power off placeholder is still the AC target: not a user choice,
+      // replace it right away.
+      ESP_LOGI(TAG, "Room compensation: AC target %.0f is the power off placeholder, replacing it", reported_target);
+      this->compensation_sent_target_ = reported_target;
+      this->reset_room_compensation_();
+    } else {
+      // The AC target differs from what we sent: it was changed outside the compensation (IR remote, first start,
+      // remembered target restored on power on). Take it as the target the user wants and start over.
+      ESP_LOGI(TAG, "Room compensation: AC target %.0f set externally, using it as desired target", reported_target);
+      this->compensation_desired_target_ = reported_target;
+      this->compensation_sent_target_ = reported_target;
+      this->compensation_placeholder_.reset();
+      this->reset_room_compensation_();
+      this->save_settings_();
+    }
   }
   const uint32_t now = this->current_time_ms();
   const bool urgent = this->compensation_recompute_now_;
@@ -401,6 +496,17 @@ void HlinkAc::update_room_compensation_() {
     }
     this->compensation_level_change_allowed_now_ = false;
   }
+  this->update_compensation_stop_level_since_(now);
+
+  // Power off: the stop level alone did not bring the room back to the target
+  if (this->compensation_power_off_enabled_ && this->compensation_stop_level_since_ms_.has_value() &&
+      room_compensation::should_power_off(this->compensation_boost_, error, this->compensation_power_off_threshold_,
+                                          now - this->compensation_stop_level_since_ms_.value(),
+                                          this->compensation_power_off_delay_ms_)) {
+    this->compensation_confirmer_.reset();
+    this->enter_compensation_pause_(mode, error);
+    return;
+  }
 
   // Target follows the AC sensor
   const float raw = this->raw_indoor_temperature_.value();
@@ -408,8 +514,10 @@ void HlinkAc::update_room_compensation_() {
   if (changed || target != sent || now - this->compensation_last_log_ms_ >= ROOM_COMPENSATION_LOG_INTERVAL_MS) {
     this->compensation_last_log_ms_ = now;
     ESP_LOGD(TAG,
-             "Room compensation: room %.1f, desired %.1f, AC sensor %.0f, error %.2f, boost %d, target %.0f (sent %.0f)",
-             room, desired, raw, error, this->compensation_boost_, target, sent);
+             "Room compensation: room %.1f, desired %.1f, AC sensor %.0f, error %.2f, boost %d, gap %d, target %.0f "
+             "(sent %.0f)",
+             room, desired, raw, error, this->compensation_boost_,
+             room_compensation::gap_for_level(this->compensation_boost_, this->compensation_stop_gap_), target, sent);
   }
   if (target == sent) {
     this->compensation_confirmer_.reset();
@@ -428,6 +536,283 @@ void HlinkAc::update_room_compensation_() {
            this->compensation_boost_, desired);
   this->compensation_confirmer_.reset();
   this->send_compensated_target_(target, true);
+}
+
+void HlinkAc::update_compensation_stop_level_since_(uint32_t now) {
+  if (this->compensation_boost_ < 0) {
+    if (!this->compensation_stop_level_since_ms_.has_value()) {
+      this->compensation_stop_level_since_ms_ = now;
+    }
+  } else {
+    this->compensation_stop_level_since_ms_.reset();
+  }
+}
+
+room_compensation::AcSettingsSnapshot HlinkAc::read_ac_settings_snapshot_() const {
+  return {this->hlink_entity_status_.hlink_climate_mode, this->hlink_entity_status_.raw_fan_mode,
+          this->hlink_entity_status_.raw_target_temperature, this->hlink_entity_status_.raw_swing_mode};
+}
+
+/*
+ * Room compensation power off ("pause"). In a multi-split the indoor unit stopped at its target still gets some hot
+ * gas and keeps its fan running, so with the stop level alone the room may stay past the target. With the power off
+ * switch on, after power_off_delay at the stop level with the room still power_off_threshold past the target, the AC
+ * is switched off; it is switched back on when the room is back within power_on_threshold of the target, after at
+ * least power_off_min_time. HA keeps showing the mode, the desired target and "idle".
+ *
+ * The IR remote sends its whole state with every key. Before switching off, a placeholder target (30 heat, 18 cool)
+ * is written; while the AC is kept off, mode, fan, target and swing are compared on every polling cycle: a change
+ * nobody wrote over H-Link is the remote. If the AC is still off, the user wants it off: the pause ends and HA shows
+ * OFF. If it is on, the user switched it on: the compensation goes on as usual.
+ */
+void HlinkAc::enter_compensation_pause_(climate::ClimateMode mode, float error) {
+  ESP_LOGI(TAG, "Room compensation: room still %.2f past the target after %lus at the stop level, switching the AC off",
+           -error, this->compensation_power_off_delay_ms_ / 1000);
+  if (this->pending_action_requests_.is_empty()) {
+    this->suppress_next_beep_ = true;
+  }
+  this->compensation_write_pending_ = true;
+  auto clear_pending = [this]() { this->compensation_write_pending_ = false; };
+  if (this->compensation_use_placeholder_) {
+    const float placeholder = this->placeholder_for_(mode);
+    this->enqueue_request_(HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::TARGET_TEMP,
+                                                          static_cast<uint16_t>(placeholder)),
+                           [this, placeholder](const HlinkResponseFrame &response) {
+                             this->compensation_placeholder_ = placeholder;
+                             this->hlink_entity_status_.target_temperature = placeholder;
+                           });
+  }
+  this->enqueue_request_(
+      HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, 0x00),
+      [this, mode](const HlinkResponseFrame &response) {
+        this->compensation_write_pending_ = false;
+        this->compensation_paused_ = true;
+        this->compensation_pause_mode_ = mode;
+        this->compensation_paused_at_ms_ = this->current_time_ms();
+        this->compensation_pause_snapshot_pending_ = true;
+        this->compensation_pause_restored_ = false;
+        this->compensation_pause_resume_requested_ = false;
+        this->compensation_stop_level_since_ms_.reset();
+        this->hlink_entity_status_.power_state = false;
+        if (this->hlink_entity_status_.action.has_value()) {
+          this->action = climate::ClimateAction::CLIMATE_ACTION_IDLE;
+          this->publish_state();
+        }
+        this->save_settings_();
+      },
+      clear_pending, clear_pending, clear_pending);
+}
+
+void HlinkAc::resume_from_compensation_pause_(const char *reason) {
+  const climate::ClimateMode mode = this->compensation_pause_mode_;
+  const float desired = this->compensation_desired_target_.value_or(NAN);
+  if (std::isnan(desired)) {
+    this->end_compensation_pause_("no desired target");
+    return;
+  }
+  int8_t level = 0;
+  float target = room_compensation::hlink_target(desired);
+  const float room = this->room_temperature_();
+  if (!std::isnan(room) && this->raw_indoor_temperature_.has_value()) {
+    const float error = this->compensation_room_error_(room, mode);
+    level = room_compensation::level_for_error(error, this->compensation_boost_threshold_,
+                                               this->compensation_stop_threshold_, this->compensation_max_boost_);
+    target = this->compensation_target_for_(desired, level, mode);
+  }
+  ESP_LOGI(TAG, "Room compensation: %s, switching the AC back on (boost %d, target %.0f)", reason, level, target);
+  if (this->pending_action_requests_.is_empty()) {
+    this->suppress_next_beep_ = true;
+  }
+  this->compensation_write_pending_ = true;
+  auto clear_pending = [this]() { this->compensation_write_pending_ = false; };
+  const uint16_t hlink_target = static_cast<uint16_t>(room_compensation::hlink_target(target));
+  // The target goes first, so that the placeholder never drives the AC once it is on; it is written again after the
+  // power on in case the AC does not take a target while off.
+  this->enqueue_request_(
+      HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::TARGET_TEMP, hlink_target));
+  this->enqueue_request_(
+      HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, 0x01),
+      [this, mode, level](const HlinkResponseFrame &response) {
+        this->compensation_paused_ = false;
+        this->compensation_pause_restored_ = false;
+        this->compensation_pause_resume_requested_ = false;
+        this->compensation_pause_snapshot_pending_ = false;
+        this->hlink_entity_status_.power_state = true;
+        this->hlink_entity_status_.mode = mode;
+        this->compensation_boost_ = level;
+        this->compensation_level_changed_ms_ = this->current_time_ms();
+        this->compensation_level_change_allowed_now_ = false;
+        this->compensation_recompute_now_ = false;
+        this->compensation_confirmer_.reset();
+        this->compensation_stop_level_since_ms_.reset();
+        this->update_compensation_stop_level_since_(this->current_time_ms());
+        this->save_settings_();
+      },
+      clear_pending, clear_pending, clear_pending);
+  this->enqueue_request_(HlinkRequestFrame::with_uint16(
+      HlinkRequestFrame::Type::ST, FeatureType::MODE,
+      mode == climate::ClimateMode::CLIMATE_MODE_COOL ? HLINK_MODE_COOL : HLINK_MODE_HEAT));
+  this->enqueue_request_(
+      HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::TARGET_TEMP, hlink_target),
+      [this, target](const HlinkResponseFrame &response) {
+        this->compensation_write_pending_ = false;
+        this->compensation_sent_target_ = target;
+        this->compensation_placeholder_.reset();
+        this->compensation_last_write_ms_ = this->current_time_ms();
+        this->compensation_has_written_ = true;
+        this->hlink_entity_status_.target_temperature = target;
+        this->save_settings_();
+      },
+      clear_pending, clear_pending, clear_pending);
+}
+
+void HlinkAc::end_compensation_pause_(const char *reason) {
+  ESP_LOGI(TAG, "Room compensation: power off ended, %s", reason);
+  this->compensation_paused_ = false;
+  this->compensation_pause_restored_ = false;
+  this->compensation_pause_resume_requested_ = false;
+  this->compensation_pause_snapshot_pending_ = false;
+  this->compensation_stop_level_since_ms_.reset();
+  this->save_settings_();
+}
+
+// Runs after every complete polling cycle while the compensation keeps the AC off.
+void HlinkAc::update_compensation_pause_() {
+  if (!this->compensation_paused_) {
+    return;
+  }
+  if (!this->has_room_compensation_()) {
+    this->end_compensation_pause_("no room compensation");
+    return;
+  }
+  // Our own writes are not applied and read back yet
+  if (this->compensation_write_pending_ || !this->pending_action_requests_.is_empty()) {
+    return;
+  }
+  if (!this->hlink_entity_status_.power_state.has_value()) {
+    return;
+  }
+  if (this->hlink_entity_status_.power_state.value()) {
+    // Switched on with the IR remote: the compensation takes the remote target as the desired one, as usual
+    this->end_compensation_pause_("AC switched on outside the compensation");
+    return;
+  }
+  const room_compensation::AcSettingsSnapshot snapshot = this->read_ac_settings_snapshot_();
+  if (this->compensation_pause_snapshot_pending_) {
+    this->compensation_pause_snapshot_pending_ = false;
+    const bool restored = this->compensation_pause_restored_;
+    this->compensation_pause_restored_ = false;
+    if (restored && this->compensation_placeholder_.has_value() && snapshot.target.has_value() &&
+        snapshot.target.value() != static_cast<uint16_t>(this->compensation_placeholder_.value())) {
+      this->compensation_placeholder_.reset();
+      this->end_compensation_pause_("AC target changed during the restart (IR remote), the AC stays off");
+      return;
+    }
+    this->compensation_pause_snapshot_ = snapshot;
+  } else if (room_compensation::snapshot_changed(this->compensation_pause_snapshot_, snapshot)) {
+    if (this->compensation_placeholder_.has_value() && snapshot.target.has_value() &&
+        snapshot.target.value() != static_cast<uint16_t>(this->compensation_placeholder_.value())) {
+      this->compensation_placeholder_.reset();
+    }
+    this->end_compensation_pause_("IR remote used while the AC was kept off, the AC stays off");
+    return;
+  } else {
+    room_compensation::snapshot_fill_missing(this->compensation_pause_snapshot_, snapshot);
+  }
+  if (this->compensation_pause_resume_requested_) {
+    this->resume_from_compensation_pause_("power off disabled");
+    return;
+  }
+  const float room = this->room_temperature_();
+  const float error = std::isnan(room) || !this->compensation_desired_target_.has_value()
+                          ? NAN
+                          : this->compensation_room_error_(room, this->compensation_pause_mode_);
+  if (room_compensation::should_power_on(error, this->compensation_power_on_threshold_,
+                                         this->current_time_ms() - this->compensation_paused_at_ms_,
+                                         this->compensation_power_off_min_time_ms_)) {
+    this->resume_from_compensation_pause_(std::isnan(error) ? "no room temperature" : "room back at the target");
+  }
+}
+
+void HlinkAc::probe(const std::string &request) {
+  probe::ProbeRequest parsed;
+  std::string error;
+  if (!probe::parse_request(request, parsed, error)) {
+    ESP_LOGW(TAG, "Probe request [%s] rejected: %s", request.c_str(), error.c_str());
+#ifdef USE_TEXT_SENSOR
+    if (this->probe_text_sensor_ != nullptr) {
+      this->probe_text_sensor_->publish_state("error: " + error);
+    }
+#endif
+    return;
+  }
+  if (parsed.addresses.empty()) {
+    if (this->probe_active_) {
+      ESP_LOGI(TAG, "Probe stopped");
+    }
+    this->probe_active_ = false;
+    this->probe_addresses_.clear();
+#ifdef USE_TEXT_SENSOR
+    if (this->probe_text_sensor_ != nullptr) {
+      this->probe_text_sensor_->publish_state("stopped");
+    }
+#endif
+    return;
+  }
+  this->probe_addresses_ = parsed.addresses;
+  this->probe_index_ = 0;
+  this->probe_repeat_ms_ = parsed.repeat_s * 1000;
+  this->probe_round_started_ms_ = this->current_time_ms();
+  this->probe_active_ = true;
+  ESP_LOGI(TAG, "Probe: %u addresses, %s", static_cast<unsigned>(this->probe_addresses_.size()),
+           parsed.repeat_s > 0 ? ("every " + std::to_string(parsed.repeat_s) + " s").c_str() : "once");
+}
+
+// Picks the next probe read for the low priority slot: only while idle, at most one read per second.
+void HlinkAc::schedule_probe_() {
+  if (!this->probe_active_ || this->status_.state != IDLE || this->status_.low_priority_hlink_request.has_value()) {
+    return;
+  }
+  const uint32_t now = this->current_time_ms();
+  if (this->probe_has_read_ && now - this->probe_last_read_ms_ < probe::MIN_INTERVAL_MS) {
+    return;
+  }
+  if (this->probe_index_ >= this->probe_addresses_.size()) {
+    if (this->probe_repeat_ms_ == 0) {
+      this->probe_active_ = false;
+      ESP_LOGI(TAG, "Probe done");
+      return;
+    }
+    if (now - this->probe_round_started_ms_ < this->probe_repeat_ms_) {
+      return;
+    }
+    this->probe_index_ = 0;
+  }
+  if (this->probe_index_ == 0) {
+    this->probe_round_started_ms_ = now;
+  }
+  const uint16_t address = this->probe_addresses_[this->probe_index_++];
+  this->probe_last_read_ms_ = now;
+  this->probe_has_read_ = true;
+  this->status_.low_priority_hlink_request =
+      HlinkRequest{HlinkRequestFrame{HlinkRequestFrame::Type::MT, {address}},
+                   [this, address](const HlinkResponseFrame &response) {
+                     this->publish_probe_result_(address, "OK " + response.p_value_as_string().value_or(""));
+                   },
+                   [this, address]() { this->publish_probe_result_(address, "NG"); },
+                   [this, address]() { this->publish_probe_result_(address, "INVALID"); },
+                   [this, address]() { this->publish_probe_result_(address, "TIMEOUT"); }};
+}
+
+void HlinkAc::publish_probe_result_(uint16_t address, const std::string &result) {
+  char address_str[5];
+  snprintf(address_str, sizeof(address_str), "%04X", address);
+  ESP_LOGI(TAG, "Probe %s: %s", address_str, result.c_str());
+#ifdef USE_TEXT_SENSOR
+  if (this->probe_text_sensor_ != nullptr) {
+    this->probe_text_sensor_->publish_state(std::string(address_str) + "=" + result);
+  }
+#endif
 }
 
 void HlinkAc::refresh_non_idle_timeout_(uint32_t non_idle_timeout_limit_ms) {
@@ -693,6 +1078,9 @@ void HlinkAc::loop() {
     this->request_status_update_();
   }
 
+  // Register probe reads go through the low priority slot below
+  this->schedule_probe_();
+
   // Request low priority feature if idling and nothing else to do. Modeled as a single-feature polling cycle.
   if (this->status_.state == IDLE && this->status_.low_priority_hlink_request.has_value()) {
     PollCycleDefinition low_priority_definition{};
@@ -738,11 +1126,16 @@ bool HlinkAc::handle_hlink_request_response_(const HlinkRequest &request, const 
 }
 
 void HlinkAc::publish_updates_if_any_() {
+  this->update_compensation_pause_();
+  // While the room compensation keeps the AC off, HA keeps showing the mode, the desired target and "idle"
+  const bool paused = this->compensation_paused_;
   if (this->hlink_entity_status_.has_minimal_hvac_status()) {
     bool should_publish_climate_state = false;
     // Mode
-    if (this->mode != this->hlink_entity_status_.mode.value()) {
-      this->mode = this->hlink_entity_status_.mode.value();
+    const esphome::climate::ClimateMode shown_mode =
+        paused ? this->compensation_pause_mode_ : this->hlink_entity_status_.mode.value();
+    if (this->mode != shown_mode) {
+      this->mode = shown_mode;
       if (this->mode == esphome::climate::ClimateMode::CLIMATE_MODE_OFF) {
         this->hlink_entity_status_.target_temperature = NAN;
       }
@@ -750,7 +1143,7 @@ void HlinkAc::publish_updates_if_any_() {
     }
     // Target Temp: with room compensation HA shows the target wanted by the user, not the shifted one sent to the AC
     float shown_target_temperature = this->hlink_entity_status_.target_temperature.value();
-    if (this->has_room_compensation_() && this->is_compensation_eligible_() &&
+    if (this->has_room_compensation_() && (paused || this->is_compensation_eligible_()) &&
         this->compensation_desired_target_.has_value()) {
       shown_target_temperature = this->compensation_desired_target_.value();
     }
@@ -781,9 +1174,13 @@ void HlinkAc::publish_updates_if_any_() {
       should_publish_climate_state = true;
     }
     // HVAC Action (actively heating, cooling, etc.)
-    if (this->hlink_entity_status_.action.has_value() && this->hlink_entity_status_.action.value() != this->action) {
-      this->action = this->hlink_entity_status_.action.value();
-      should_publish_climate_state = true;
+    if (this->hlink_entity_status_.action.has_value()) {
+      const esphome::climate::ClimateAction shown_action =
+          paused ? esphome::climate::ClimateAction::CLIMATE_ACTION_IDLE : this->hlink_entity_status_.action.value();
+      if (shown_action != this->action) {
+        this->action = shown_action;
+        should_publish_climate_state = true;
+      }
     }
     // Leave home mode
     if (this->hlink_entity_status_.leave_home_enabled.has_value()) {
@@ -1004,6 +1401,11 @@ void HlinkAc::add_send_hlink_cmd_result_callback(std::function<void(const SendHl
 }
 
 void HlinkAc::control(const esphome::climate::ClimateCall &call) {
+  if (this->compensation_paused_ && (call.get_mode().has_value() || call.get_preset().has_value())) {
+    // A mode or preset chosen in HA takes over from the compensation power off. Switched back on, a placeholder
+    // target still on the AC is replaced by the compensation at the next reading.
+    this->end_compensation_pause_("mode changed from Home Assistant");
+  }
   climate::ClimateMode requested_mode = call.get_mode().value_or(this->mode);
   if (call.get_mode().has_value()) {
     climate::ClimateMode mode = *call.get_mode();
@@ -1093,27 +1495,38 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
     // New target from HA: decide the boost level right away and send without waiting for the loops.
     const float desired = call.get_target_temperature().value();
     this->compensation_desired_target_ = desired;
-    float target = desired;
-    const float room = this->room_temperature_();
-    if (!std::isnan(room) && this->raw_indoor_temperature_.has_value()) {
-      const float error = this->compensation_room_error_(room, requested_mode);
-      this->compensation_boost_ =
-          room_compensation::level_for_error(error, this->compensation_boost_threshold_,
-                                             this->compensation_stop_threshold_, this->compensation_max_boost_);
-      target = this->compensation_target_for_(desired, this->compensation_boost_, requested_mode);
-      ESP_LOGI(TAG, "Room compensation: desired %.1f, room %.1f, AC sensor %.0f, boost %d -> target %.0f", desired,
-               room, this->raw_indoor_temperature_.value(), this->compensation_boost_, target);
+    if (this->compensation_paused_) {
+      // The AC is kept off: nothing to send, the new target decides when it is switched back on.
+      ESP_LOGI(TAG, "Room compensation: desired %.1f while the AC is kept off", desired);
+      this->target_temperature = desired;
+      this->publish_state();
+      this->save_settings_();
     } else {
-      this->compensation_boost_ = 0;
-      target = room_compensation::hlink_target(desired);
-      ESP_LOGI(TAG, "Room compensation: desired %.1f, no room temperature -> target %.0f", desired, target);
+      float target = desired;
+      const float room = this->room_temperature_();
+      if (!std::isnan(room) && this->raw_indoor_temperature_.has_value()) {
+        const float error = this->compensation_room_error_(room, requested_mode);
+        this->compensation_boost_ =
+            room_compensation::level_for_error(error, this->compensation_boost_threshold_,
+                                               this->compensation_stop_threshold_, this->compensation_max_boost_);
+        target = this->compensation_target_for_(desired, this->compensation_boost_, requested_mode);
+        ESP_LOGI(TAG, "Room compensation: desired %.1f, room %.1f, AC sensor %.0f, boost %d -> target %.0f", desired,
+                 room, this->raw_indoor_temperature_.value(), this->compensation_boost_, target);
+      } else {
+        this->compensation_boost_ = 0;
+        target = room_compensation::hlink_target(desired);
+        ESP_LOGI(TAG, "Room compensation: desired %.1f, no room temperature -> target %.0f", desired, target);
+      }
+      this->compensation_level_changed_ms_ = this->current_time_ms();
+      this->compensation_level_change_allowed_now_ = false;
+      this->compensation_recompute_now_ = false;
+      // A new target restarts the power off delay
+      this->compensation_stop_level_since_ms_.reset();
+      this->update_compensation_stop_level_since_(this->current_time_ms());
+      this->compensation_confirmer_.reset();
+      this->target_temperature = desired;
+      this->send_compensated_target_(target, false);
     }
-    this->compensation_level_changed_ms_ = this->current_time_ms();
-    this->compensation_level_change_allowed_now_ = false;
-    this->compensation_recompute_now_ = false;
-    this->compensation_confirmer_.reset();
-    this->target_temperature = desired;
-    this->send_compensated_target_(target, false);
   } else if (call.get_target_temperature().has_value()) {
     // H-Link takes whole degrees: a fractional step (allowed with the room compensation) is rounded here
     float target_temperature = room_compensation::hlink_target(call.get_target_temperature().value());
@@ -1127,6 +1540,7 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
         [this, target_temperature](const HlinkResponseFrame &response) {
           this->hlink_entity_status_.target_temperature = target_temperature;
           this->target_temperature = target_temperature;
+          this->compensation_placeholder_.reset();
           this->publish_state();
         });
   }
@@ -1182,6 +1596,10 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
           HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, 0x01));
     }
   }
+  if (this->compensation_paused_ && (call.get_fan_mode().has_value() || call.get_swing_mode().has_value())) {
+    // Our own writes while the AC is kept off: read the settings again before watching for the IR remote
+    this->compensation_pause_snapshot_pending_ = true;
+  }
 }
 
 void HlinkAc::set_supported_climate_modes(esphome::climate::ClimateModeMask modes) {
@@ -1191,6 +1609,7 @@ void HlinkAc::set_supported_climate_modes(esphome::climate::ClimateModeMask mode
 
 HlinkRequest HlinkAc::make_swing_mode_request_() {
   return {{HlinkRequestFrame::Type::MT, {FeatureType::SWING_MODE}}, [this](const HlinkResponseFrame &response) {
+            this->hlink_entity_status_.raw_swing_mode = response.p_value_as_uint16();
             if (response.p_value_as_uint16() == HLINK_SWING_OFF) {
               this->hlink_entity_status_.swing_mode = esphome::climate::ClimateSwingMode::CLIMATE_SWING_OFF;
             } else if (response.p_value_as_uint16() == HLINK_SWING_VERTICAL) {
@@ -1395,6 +1814,9 @@ void HlinkAc::set_text_sensor(TextSensorType type, text_sensor::TextSensor *text
       this->model_name_text_sensor_ = text_sensor;
       this->status_.polling_features.push_back(this->make_model_name_request_());
       break;
+    case TextSensorType::PROBE:
+      this->probe_text_sensor_ = text_sensor;
+      break;
     default:
       break;
   }
@@ -1492,6 +1914,9 @@ void HlinkAc::save_settings_() {
       this->stored_target_temperatures_.dry_target_temperature.value_or(NAN),
       this->compensation_desired_target_.value_or(NAN),
       this->compensation_sent_target_.value_or(NAN),
+      static_cast<uint8_t>(this->compensation_paused_ ? 1 : 0),
+      static_cast<uint8_t>(this->compensation_pause_mode_ == climate::ClimateMode::CLIMATE_MODE_COOL ? 1 : 0),
+      this->compensation_placeholder_.value_or(NAN),
   };
   if (!this->rtc_.save(&settings)) {
     ESP_LOGW(TAG, "Failed to save settings");

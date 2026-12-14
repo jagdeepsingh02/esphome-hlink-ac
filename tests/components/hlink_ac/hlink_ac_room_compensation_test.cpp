@@ -1,4 +1,5 @@
 #include "common.h"
+#include "hlink_test_utils.h"
 
 namespace esphome::hlink_ac::testing {
 
@@ -150,6 +151,201 @@ TEST(HlinkRoomCompensationTest, ConfirmationIsFasterThanCompressorReaction) {
   // compressor starts reacting to a gap change (measured on the history of 13/12/2026)
   EXPECT_LE(ROOM_COMPENSATION_CONFIRM_READINGS, 2);
   EXPECT_LE(ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS, 5000u);
+}
+
+// ----- stop gap (Revision 5) -----
+
+using room_compensation::gap_for_level;
+
+TEST(HlinkRoomCompensationTest, StopLevelUsesStopGap) {
+  EXPECT_EQ(gap_for_level(-1, 1), -1);
+  EXPECT_EQ(gap_for_level(-1, 2), -2);
+  EXPECT_EQ(gap_for_level(-1, 3), -3);
+}
+
+TEST(HlinkRoomCompensationTest, OtherLevelsIgnoreStopGap) {
+  EXPECT_EQ(gap_for_level(0, 2), 0);
+  EXPECT_EQ(gap_for_level(1, 2), 1);
+  EXPECT_EQ(gap_for_level(2, 3), 2);
+}
+
+TEST(HlinkRoomCompensationTest, StopGapTwoSendsSensorMinusTwo) {
+  // Night of 13-14/12/2026: AC sensor 26, room past the target. Gap 1 sent 25 (real gap 0.5-1.4 C, not always past
+  // the indoor unit switch off point), gap 2 sends 24 (real gap at least 1.5 C).
+  EXPECT_FLOAT_EQ(compensated_target(26.0f, gap_for_level(-1, 1), 21.0f, 6.0f), 25.0f);
+  EXPECT_FLOAT_EQ(compensated_target(26.0f, gap_for_level(-1, 2), 21.0f, 6.0f), 24.0f);
+  // Cooling: the gap is signed the other way
+  EXPECT_FLOAT_EQ(compensated_target(24.0f, -gap_for_level(-1, 2), 24.0f, 6.0f), 26.0f);
+}
+
+TEST(HlinkRoomCompensationTest, StopGapStaysInsideBounds) {
+  // desired - max_offset bound still applies
+  EXPECT_FLOAT_EQ(compensated_target(18.0f, gap_for_level(-1, 3), 20.0f, 4.0f), 16.0f);
+  EXPECT_FLOAT_EQ(compensated_target(20.0f, gap_for_level(-1, 3), 21.0f, 2.0f), 19.0f);
+}
+
+// ----- power off -----
+
+using room_compensation::should_power_off;
+using room_compensation::should_power_on;
+
+constexpr uint32_t DELAY_MS = 600000;
+constexpr uint32_t MIN_OFF_MS = 300000;
+
+TEST(HlinkRoomCompensationTest, PowerOffNeedsStopLevelHeldForTheDelay) {
+  EXPECT_FALSE(should_power_off(-1, -0.7f, 0.5f, DELAY_MS - 1, DELAY_MS));
+  EXPECT_TRUE(should_power_off(-1, -0.7f, 0.5f, DELAY_MS, DELAY_MS));
+}
+
+TEST(HlinkRoomCompensationTest, PowerOffNeedsRoomPastThreshold) {
+  EXPECT_FALSE(should_power_off(-1, -0.4f, 0.5f, DELAY_MS, DELAY_MS));
+  EXPECT_TRUE(should_power_off(-1, -0.5f, 0.5f, DELAY_MS, DELAY_MS));
+}
+
+TEST(HlinkRoomCompensationTest, NoPowerOffOutsideStopLevel) {
+  EXPECT_FALSE(should_power_off(0, -0.7f, 0.5f, DELAY_MS, DELAY_MS));
+  EXPECT_FALSE(should_power_off(1, -0.7f, 0.5f, DELAY_MS, DELAY_MS));
+}
+
+TEST(HlinkRoomCompensationTest, NoPowerOffWithoutRoomReading) {
+  EXPECT_FALSE(should_power_off(-1, NAN, 0.5f, DELAY_MS, DELAY_MS));
+}
+
+TEST(HlinkRoomCompensationTest, PowerOnWhenRoomBackAtTarget) {
+  EXPECT_FALSE(should_power_on(-0.1f, 0.0f, MIN_OFF_MS, MIN_OFF_MS));
+  EXPECT_TRUE(should_power_on(0.0f, 0.0f, MIN_OFF_MS, MIN_OFF_MS));
+  EXPECT_TRUE(should_power_on(0.3f, 0.0f, MIN_OFF_MS, MIN_OFF_MS));
+  // power_on_threshold lets the AC back on while the room is still a little past the target
+  EXPECT_TRUE(should_power_on(-0.2f, 0.2f, MIN_OFF_MS, MIN_OFF_MS));
+}
+
+TEST(HlinkRoomCompensationTest, PowerOnWaitsForMinimumOffTime) {
+  EXPECT_FALSE(should_power_on(0.5f, 0.0f, MIN_OFF_MS - 1, MIN_OFF_MS));
+  EXPECT_TRUE(should_power_on(0.5f, 0.0f, MIN_OFF_MS, MIN_OFF_MS));
+}
+
+TEST(HlinkRoomCompensationTest, PowerOnRightAwayWithoutRoomReading) {
+  EXPECT_TRUE(should_power_on(NAN, 0.0f, 0, MIN_OFF_MS));
+}
+
+// ----- IR remote recognition while the AC is kept off -----
+
+using room_compensation::AcSettingsSnapshot;
+using room_compensation::snapshot_changed;
+using room_compensation::snapshot_fill_missing;
+
+TEST(HlinkRoomCompensationTest, SameSettingsAreNotTheRemote) {
+  const AcSettingsSnapshot before{HLINK_MODE_HEAT, HLINK_FAN_AUTO, 30, HLINK_SWING_OFF};
+  EXPECT_FALSE(snapshot_changed(before, before));
+}
+
+TEST(HlinkRoomCompensationTest, RemoteReplacesPlaceholderTarget) {
+  // The remote "off" key sends its own target (22) over the placeholder (30)
+  const AcSettingsSnapshot before{HLINK_MODE_HEAT, HLINK_FAN_AUTO, 30, HLINK_SWING_OFF};
+  const AcSettingsSnapshot now{HLINK_MODE_HEAT, HLINK_FAN_AUTO, 22, HLINK_SWING_OFF};
+  EXPECT_TRUE(snapshot_changed(before, now));
+}
+
+TEST(HlinkRoomCompensationTest, AnyChangedFieldIsTheRemote) {
+  const AcSettingsSnapshot before{HLINK_MODE_HEAT, HLINK_FAN_AUTO, 30, HLINK_SWING_OFF};
+  AcSettingsSnapshot mode = before;
+  mode.mode = HLINK_MODE_COOL;
+  AcSettingsSnapshot fan = before;
+  fan.fan = HLINK_FAN_LOW;
+  AcSettingsSnapshot swing = before;
+  swing.swing = HLINK_SWING_VERTICAL;
+  EXPECT_TRUE(snapshot_changed(before, mode));
+  EXPECT_TRUE(snapshot_changed(before, fan));
+  EXPECT_TRUE(snapshot_changed(before, swing));
+}
+
+TEST(HlinkRoomCompensationTest, MissingValuesAreNotAChange) {
+  // Fan and swing are not read at boot; a failed read leaves a value missing
+  const AcSettingsSnapshot before{HLINK_MODE_HEAT, {}, 30, {}};
+  const AcSettingsSnapshot now{HLINK_MODE_HEAT, HLINK_FAN_LOW, 30, HLINK_SWING_BOTH};
+  EXPECT_FALSE(snapshot_changed(before, now));
+  EXPECT_FALSE(snapshot_changed(now, AcSettingsSnapshot{}));
+}
+
+TEST(HlinkRoomCompensationTest, SnapshotIsCompletedWithLaterReadings) {
+  AcSettingsSnapshot before{HLINK_MODE_HEAT, {}, 30, {}};
+  snapshot_fill_missing(before, AcSettingsSnapshot{HLINK_MODE_HEAT, HLINK_FAN_LOW, 30, HLINK_SWING_OFF});
+  EXPECT_FALSE(snapshot_changed(before, AcSettingsSnapshot{HLINK_MODE_HEAT, HLINK_FAN_LOW, 30, HLINK_SWING_OFF}));
+  EXPECT_TRUE(snapshot_changed(before, AcSettingsSnapshot{HLINK_MODE_HEAT, HLINK_FAN_AUTO, 30, HLINK_SWING_OFF}));
+  // Values already known are not overwritten
+  snapshot_fill_missing(before, AcSettingsSnapshot{HLINK_MODE_COOL, HLINK_FAN_HIGH, 22, HLINK_SWING_BOTH});
+  EXPECT_EQ(before.mode.value(), HLINK_MODE_HEAT);
+  EXPECT_EQ(before.target.value(), 30);
+}
+
+TEST(HlinkRoomCompensationTest, PlaceholdersAreNeverValidRemoteNightTargets) {
+  EXPECT_FLOAT_EQ(ROOM_COMPENSATION_PLACEHOLDER_HEAT, 30.0f);
+  EXPECT_FLOAT_EQ(ROOM_COMPENSATION_PLACEHOLDER_COOL, 18.0f);
+  EXPECT_GE(ROOM_COMPENSATION_PLACEHOLDER_COOL, ROOM_COMPENSATION_TARGET_MIN);
+  EXPECT_LE(ROOM_COMPENSATION_PLACEHOLDER_HEAT, ROOM_COMPENSATION_TARGET_MAX);
+}
+
+// ----- register probe request parsing -----
+
+TEST(HlinkProbeTest, ParsesAddressList) {
+  probe::ProbeRequest request;
+  std::string error;
+  ASSERT_TRUE(probe::parse_request("0007,0008;0202 0203", request, error));
+  EXPECT_EQ(request.addresses, (std::vector<uint16_t>{0x0007, 0x0008, 0x0202, 0x0203}));
+  EXPECT_EQ(request.repeat_s, 0U);
+}
+
+TEST(HlinkProbeTest, ParsesRepeatPeriod) {
+  probe::ProbeRequest request;
+  std::string error;
+  ASSERT_TRUE(probe::parse_request("0007,0008@10", request, error));
+  EXPECT_EQ(request.addresses.size(), 2U);
+  EXPECT_EQ(request.repeat_s, 10U);
+}
+
+TEST(HlinkProbeTest, AcceptsLowerCaseHex) {
+  probe::ProbeRequest request;
+  std::string error;
+  ASSERT_TRUE(probe::parse_request("0a0f", request, error));
+  EXPECT_EQ(request.addresses, (std::vector<uint16_t>{0x0A0F}));
+}
+
+TEST(HlinkProbeTest, StopAndEmptyGiveNoAddresses) {
+  probe::ProbeRequest request;
+  std::string error;
+  ASSERT_TRUE(probe::parse_request("stop", request, error));
+  EXPECT_TRUE(request.addresses.empty());
+  ASSERT_TRUE(probe::parse_request("", request, error));
+  EXPECT_TRUE(request.addresses.empty());
+}
+
+TEST(HlinkProbeTest, RejectsMalformedRequests) {
+  probe::ProbeRequest request;
+  std::string error;
+  EXPECT_FALSE(probe::parse_request("007", request, error));
+  EXPECT_FALSE(probe::parse_request("00G7", request, error));
+  EXPECT_FALSE(probe::parse_request("0007@", request, error));
+  EXPECT_FALSE(probe::parse_request("0007@x", request, error));
+  EXPECT_FALSE(probe::parse_request("0007@4", request, error));
+  EXPECT_FALSE(error.empty());
+}
+
+TEST(HlinkProbeTest, NoWayToWriteAValue) {
+  // "ST" style requests ("0007,01" would be a 2-digit token) are rejected
+  probe::ProbeRequest request;
+  std::string error;
+  EXPECT_FALSE(probe::parse_request("0007,01", request, error));
+  EXPECT_FALSE(probe::parse_request("ST 0007", request, error));
+}
+
+TEST(HlinkProbeTest, RejectsMoreThanSixteenAddresses) {
+  probe::ProbeRequest request;
+  std::string error;
+  std::string list;
+  for (int i = 0; i < 17; i++) {
+    list += (i ? "," : "") + to_hex_u16(static_cast<uint16_t>(i));
+  }
+  EXPECT_FALSE(probe::parse_request(list, request, error));
 }
 
 }  // namespace esphome::hlink_ac::testing

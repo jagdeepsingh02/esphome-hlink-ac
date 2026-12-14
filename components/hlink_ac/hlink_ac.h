@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cmath>
+#include <string>
+#include <vector>
 
 #include "esphome/core/component.h"
 #include "esphome/components/uart/uart.h"
@@ -52,6 +54,15 @@ constexpr uint8_t ROOM_COMPENSATION_CONFIRM_READINGS = 2;
 constexpr uint32_t ROOM_COMPENSATION_MIN_WRITE_INTERVAL_MS = 5000;
 // Debug log of the compensation state at most this often (it is evaluated on every AC sensor reading)
 constexpr uint32_t ROOM_COMPENSATION_LOG_INTERVAL_MS = 30000;
+// Distance from the AC sensor sent at the stop level. H-Link reports the sensor in whole degrees (26 = 25.5-26.4)
+// and the indoor unit switches off at its target + OFTMPW (~1 C, service manual): a gap of 2 always gets past it.
+constexpr uint8_t ROOM_COMPENSATION_DEFAULT_STOP_GAP = 2;
+constexpr uint8_t ROOM_COMPENSATION_MIN_STOP_GAP = 1;
+constexpr uint8_t ROOM_COMPENSATION_MAX_STOP_GAP = 3;
+// Targets written before the compensation switches the AC off. The IR remote sends its whole state (target included)
+// with every key, so a remote key pressed while the AC is kept off replaces them and can be told apart.
+constexpr float ROOM_COMPENSATION_PLACEHOLDER_HEAT = 30.0f;
+constexpr float ROOM_COMPENSATION_PLACEHOLDER_COOL = 18.0f;
 
 // Pure helpers of the room temperature compensation (kept free of component state so they can be unit tested).
 //
@@ -97,6 +108,175 @@ inline int8_t next_boost(int8_t current, float error, float boost_threshold, flo
 
 // H-Link targets are whole degrees: round to the nearest one (a desired room target may have decimals).
 inline float hlink_target(float temperature) { return std::round(temperature); }
+
+// Gap between the target and the AC sensor for a boost level: the stop level (-1) uses stop_gap degrees, the other
+// levels their own value.
+inline int8_t gap_for_level(int8_t level, uint8_t stop_gap) {
+  return level < 0 ? static_cast<int8_t>(-static_cast<int8_t>(stop_gap)) : level;
+}
+
+// Power off: the stop level has been held for power_off_delay and the room is still at least power_off_threshold past
+// the target (error <= -threshold). In a multi-split the stopped indoor unit still gets some hot gas and its fan keeps
+// running, so the room may keep warming up at the stop level.
+inline bool should_power_off(int8_t level, float error, float power_off_threshold, uint32_t stop_level_ms,
+                             uint32_t power_off_delay_ms) {
+  return level < 0 && !std::isnan(error) && error <= -power_off_threshold && stop_level_ms >= power_off_delay_ms;
+}
+
+// Power back on: the room is back within power_on_threshold of the target and the AC has been off for at least
+// min_off_ms. Without a room reading there is nothing to decide on: the AC is given back right away.
+inline bool should_power_on(float error, float power_on_threshold, uint32_t off_ms, uint32_t min_off_ms) {
+  if (std::isnan(error)) {
+    return true;
+  }
+  return error >= -power_on_threshold && off_ms >= min_off_ms;
+}
+
+// Settings read from the AC while the compensation keeps it off (raw H-Link values). A change nobody wrote over
+// H-Link comes from the IR remote.
+struct AcSettingsSnapshot {
+  optional<uint16_t> mode;
+  optional<uint16_t> fan;
+  optional<uint16_t> target;
+  optional<uint16_t> swing;
+};
+
+inline bool snapshot_field_changed(const optional<uint16_t> &before, const optional<uint16_t> &now) {
+  return before.has_value() && now.has_value() && before.value() != now.value();
+}
+
+inline bool snapshot_changed(const AcSettingsSnapshot &before, const AcSettingsSnapshot &now) {
+  return snapshot_field_changed(before.mode, now.mode) || snapshot_field_changed(before.fan, now.fan) ||
+         snapshot_field_changed(before.target, now.target) || snapshot_field_changed(before.swing, now.swing);
+}
+
+// Completes the reference snapshot with values read for the first time (e.g. fan and swing, not read at boot).
+inline void snapshot_fill_missing(AcSettingsSnapshot &before, const AcSettingsSnapshot &now) {
+  if (!before.mode.has_value()) {
+    before.mode = now.mode;
+  }
+  if (!before.fan.has_value()) {
+    before.fan = now.fan;
+  }
+  if (!before.target.has_value()) {
+    before.target = now.target;
+  }
+  if (!before.swing.has_value()) {
+    before.swing = now.swing;
+  }
+}
+
+}  // namespace room_compensation
+
+// Register probe: reads of arbitrary H-Link addresses, sent only while the bus is idle (debugging aid).
+namespace probe {
+
+constexpr size_t MAX_ADDRESSES = 16;
+// At most one probe read per second
+constexpr uint32_t MIN_INTERVAL_MS = 1000;
+// Shortest repeat period of a probe list
+constexpr uint32_t MIN_REPEAT_S = 5;
+
+struct ProbeRequest {
+  std::vector<uint16_t> addresses;
+  uint32_t repeat_s{0};  // 0 = read the list once
+};
+
+inline int hex_digit_value(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  return -1;
+}
+
+// Parses "0007,0008,0202@10": up to MAX_ADDRESSES four-digit hex addresses separated by commas, semicolons or
+// spaces, and an optional "@seconds" repeat period (at least MIN_REPEAT_S). An empty text or "stop" gives an empty
+// list. Returns false with a message on a malformed request. Reads only: there is no way to write a value.
+inline bool parse_request(const std::string &text, ProbeRequest &out, std::string &error) {
+  out = ProbeRequest{};
+  std::string list = text;
+  const size_t at = text.find('@');
+  if (at != std::string::npos) {
+    list = text.substr(0, at);
+    const std::string repeat = text.substr(at + 1);
+    if (repeat.empty() || repeat.size() > 5) {
+      error = "invalid repeat period";
+      return false;
+    }
+    uint32_t seconds = 0;
+    for (const char c : repeat) {
+      if (c < '0' || c > '9') {
+        error = "invalid repeat period";
+        return false;
+      }
+      seconds = seconds * 10 + static_cast<uint32_t>(c - '0');
+    }
+    if (seconds < MIN_REPEAT_S) {
+      error = "repeat period shorter than 5 s";
+      return false;
+    }
+    out.repeat_s = seconds;
+  }
+  std::string token;
+  bool stop = false;
+  auto flush_token = [&]() -> bool {
+    if (token.empty()) {
+      return true;
+    }
+    if (token == "stop" || token == "STOP") {
+      stop = true;
+      token.clear();
+      return true;
+    }
+    if (token.size() != 4) {
+      error = "address " + token + " is not 4 hex digits";
+      return false;
+    }
+    uint16_t address = 0;
+    for (const char c : token) {
+      const int digit = hex_digit_value(c);
+      if (digit < 0) {
+        error = "address " + token + " is not 4 hex digits";
+        return false;
+      }
+      address = static_cast<uint16_t>((address << 4) | digit);
+    }
+    if (out.addresses.size() >= MAX_ADDRESSES) {
+      error = "more than 16 addresses";
+      return false;
+    }
+    out.addresses.push_back(address);
+    token.clear();
+    return true;
+  };
+  for (const char c : list) {
+    if (c == ',' || c == ';' || c == ' ') {
+      if (!flush_token()) {
+        return false;
+      }
+    } else {
+      token += c;
+    }
+  }
+  if (!flush_token()) {
+    return false;
+  }
+  if (stop) {
+    out.addresses.clear();
+    out.repeat_s = 0;
+  }
+  return true;
+}
+
+}  // namespace probe
+
+namespace room_compensation {
 
 // Target to send: AC sensor + boost (boost already signed: negative when cooling), rounded to a whole degree,
 // kept within desired +- max_offset (bounds rounded inwards, so a fractional desired target still gives a whole
@@ -165,6 +345,10 @@ struct HlinkEntityStatus {
   optional<esphome::climate::ClimateSwingMode> swing_mode;
   optional<bool> leave_home_enabled;
   optional<std::string> model_name;
+  // Raw H-Link values of target, fan and swing, kept also while the AC is off (the parsed values are not)
+  optional<uint16_t> raw_target_temperature;
+  optional<uint16_t> raw_fan_mode;
+  optional<uint16_t> raw_swing_mode;
 #ifdef USE_SWITCH
   optional<bool> remote_control_lock;
 #endif
@@ -411,6 +595,8 @@ enum class BinarySensorType {
 #ifdef USE_TEXT_SENSOR
 enum class TextSensorType {
   MODEL_NAME,
+  // Results of the register probe
+  PROBE,
   COUNT,
 };
 #endif
@@ -431,6 +617,22 @@ struct HlinkAcSettings {
   float dry_target_temperature;
   // Room compensation: target wanted by the user and the (shifted) target last sent to the AC. NAN when unused.
   // Persisted so that after a reboot the shifted target read from the AC is not mistaken for the user's choice.
+  float compensation_desired_target;
+  float compensation_sent_target;
+  // Room compensation power off: 1 while the compensation keeps the AC off, in mode 0 = heat / 1 = cool, and the
+  // placeholder target written before switching it off (NAN when none).
+  uint8_t compensation_paused;
+  uint8_t compensation_pause_mode;
+  float compensation_pause_placeholder;
+};
+
+// Layout of HlinkAcSettings before the power off fields, read once to migrate the stored settings.
+struct HlinkAcSettingsV1 {
+  bool beeper_enabled;
+  float heat_target_temperature;
+  float cool_target_temperature;
+  float heat_cool_target_temperature;
+  float dry_target_temperature;
   float compensation_desired_target;
   float compensation_sent_target;
 };
@@ -500,6 +702,7 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   bool debug_discovery_running_{false};
   text_sensor::TextSensor *model_name_text_sensor_{nullptr};
   text_sensor::TextSensor *debug_discovery_text_sensor_{nullptr};
+  text_sensor::TextSensor *probe_text_sensor_{nullptr};
 #endif
  public:
   HlinkAc();
@@ -526,6 +729,15 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   float get_current_temperature_offset() const { return this->current_temperature_offset_; }
   void send_hlink_cmd(std::string cmd_type, std::string address, optional<std::string> data);
   void add_send_hlink_cmd_result_callback(std::function<void(const SendHlinkCmdResult &)> &&callback);
+  // Register probe: MT reads of the addresses in `request` ("0007,0008@10"), one per second while the bus is idle.
+  void probe(const std::string &request);
+  // Room compensation: distance from the AC sensor at the stop level (1-3) and power off on/off.
+  void set_compensation_stop_gap(uint8_t stop_gap);
+  uint8_t get_compensation_stop_gap() const { return this->compensation_stop_gap_; }
+  void set_compensation_power_off_enabled(bool enabled);
+  void set_compensation_power_off(float power_off_threshold, float power_on_threshold, uint32_t power_off_delay_ms,
+                                  uint32_t power_off_min_time_ms, bool placeholder);
+  bool is_compensation_paused() const { return this->compensation_paused_; }
 
  protected:
   ComponentStatus status_ = ComponentStatus();
@@ -561,6 +773,49 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   bool compensation_write_pending_{false};
   // Skip the beeper for the next batch of requests (automatic corrections must be silent)
   bool suppress_next_beep_{false};
+  // Distance from the AC sensor sent at the stop level
+  uint8_t compensation_stop_gap_{ROOM_COMPENSATION_DEFAULT_STOP_GAP};
+  // Since when the stop level is held (unset at the other levels)
+  optional<uint32_t> compensation_stop_level_since_ms_;
+  // ----- Room compensation power off ("pause": the compensation switched the AC off) -----
+  bool compensation_power_off_enabled_{false};
+  float compensation_power_off_threshold_{0.5f};
+  float compensation_power_on_threshold_{0.0f};
+  uint32_t compensation_power_off_delay_ms_{600000};
+  uint32_t compensation_power_off_min_time_ms_{300000};
+  bool compensation_use_placeholder_{true};
+  bool compensation_paused_{false};
+  climate::ClimateMode compensation_pause_mode_{climate::ClimateMode::CLIMATE_MODE_HEAT};
+  uint32_t compensation_paused_at_ms_{0};
+  // Placeholder target written before the power off, until a later target write replaces it
+  optional<float> compensation_placeholder_;
+  // AC settings read at the start of the pause, compared on every polling cycle to spot the IR remote
+  room_compensation::AcSettingsSnapshot compensation_pause_snapshot_;
+  bool compensation_pause_snapshot_pending_{false};
+  // The pause was restored after a reboot: the first snapshot also checks that the placeholder is still there
+  bool compensation_pause_restored_{false};
+  // The power off switch was turned off during the pause: power on at the next polling cycle
+  bool compensation_pause_resume_requested_{false};
+  void update_compensation_stop_level_since_(uint32_t now);
+  void enter_compensation_pause_(climate::ClimateMode mode, float error);
+  void resume_from_compensation_pause_(const char *reason);
+  void end_compensation_pause_(const char *reason);
+  void update_compensation_pause_();
+  room_compensation::AcSettingsSnapshot read_ac_settings_snapshot_() const;
+  float placeholder_for_(climate::ClimateMode mode) const {
+    return mode == climate::ClimateMode::CLIMATE_MODE_COOL ? ROOM_COMPENSATION_PLACEHOLDER_COOL
+                                                           : ROOM_COMPENSATION_PLACEHOLDER_HEAT;
+  }
+  // ----- Register probe -----
+  std::vector<uint16_t> probe_addresses_;
+  size_t probe_index_{0};
+  uint32_t probe_repeat_ms_{0};
+  uint32_t probe_round_started_ms_{0};
+  uint32_t probe_last_read_ms_{0};
+  bool probe_has_read_{false};
+  bool probe_active_{false};
+  void schedule_probe_();
+  void publish_probe_result_(uint16_t address, const std::string &result);
   bool has_room_compensation_() const;
   float room_temperature_() const;
   bool is_compensation_eligible_() const;

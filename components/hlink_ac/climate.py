@@ -45,6 +45,13 @@ CONF_MAX_BOOST = "max_boost"
 CONF_BOOST_THRESHOLD = "boost_threshold"
 CONF_STOP_THRESHOLD = "stop_threshold"
 CONF_LEVEL_HOLD_TIME = "level_hold_time"
+CONF_STOP_GAP = "stop_gap"
+CONF_POWER_OFF_THRESHOLD = "power_off_threshold"
+CONF_POWER_ON_THRESHOLD = "power_on_threshold"
+CONF_POWER_OFF_DELAY = "power_off_delay"
+CONF_POWER_OFF_MIN_TIME = "power_off_min_time"
+CONF_POWER_OFF_PLACEHOLDER = "power_off_placeholder"
+CONF_REQUEST = "request"
 CONF_ON_SEND_HLINK_CMD_RESULT = "on_send_hlink_cmd_result"
 
 PROTOCOL_MIN_TEMPERATURE = 16.0
@@ -93,6 +100,7 @@ HlinkAcSendHlinkCmdAction = hlink_ac_ns.class_("HlinkAcSendHlinkCmd", automation
 ResetAirFilterCleanWarningAction = hlink_ac_ns.class_(
     "ResetAirFilterCleanWarning", automation.Action
 )
+HlinkAcProbeAction = hlink_ac_ns.class_("HlinkAcProbe", automation.Action)
 
 HLINK_BASE_ACTION_SCHEMA = automation.maybe_simple_id(
     {
@@ -143,6 +151,38 @@ async def reset_air_filter_clean_warning_to_code(config, action_id, template_arg
     var = cg.new_Pvariable(action_id, template_arg)
     await cg.register_parented(var, config[CONF_ID])
     return var
+
+
+# Register probe: reads (MT only) of the listed addresses, e.g. "0007,0008,0202@10" (every 10 s), "stop" to cancel.
+# One read per second at most, only while the bus is idle.
+@automation.register_action(
+    "climate.hlink_ac.probe",
+    HlinkAcProbeAction,
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.use_id(HlinkAc),
+            cv.Required(CONF_REQUEST): cv.templatable(cv.string),
+        }
+    ),
+    synchronous=True,
+)
+async def probe_to_code(config, action_id, template_arg, args):
+    var = cg.new_Pvariable(action_id, template_arg)
+    await cg.register_parented(var, config[CONF_ID])
+    request_template = await cg.templatable(config[CONF_REQUEST], args, cg.std_string)
+    cg.add(var.set_request(request_template))
+    return var
+
+
+def validate_room_compensation(config):
+    compensation = config.get(CONF_ROOM_COMPENSATION, {})
+    if compensation.get(CONF_POWER_ON_THRESHOLD, 0.0) >= compensation.get(
+        CONF_POWER_OFF_THRESHOLD, 0.5
+    ):
+        raise cv.Invalid(
+            f"{CONF_POWER_ON_THRESHOLD} must be lower than {CONF_POWER_OFF_THRESHOLD}"
+        )
+    return config
 
 
 def validate_visual(config):
@@ -248,7 +288,7 @@ CONFIG_SCHEMA = cv.All(
                     cv.Optional(CONF_BOOST_THRESHOLD, default=1.0): cv.All(
                         cv.float_, cv.Range(min=0.1, max=3.0)
                     ),
-                    # Room error (degrees past the target) from which the gap becomes -1 and the compressor stops
+                    # Room error (degrees past the target) from which the stop level (gap -stop_gap) is used
                     cv.Optional(CONF_STOP_THRESHOLD, default=0.2): cv.All(
                         cv.float_, cv.Range(min=0.0, max=2.0)
                     ),
@@ -259,6 +299,36 @@ CONFIG_SCHEMA = cv.All(
                         cv.positive_time_period_milliseconds,
                         cv.Range(min=cv.TimePeriod(seconds=30)),
                     ),
+                    # Distance from the indoor unit sensor at the stop level. H-Link reports the sensor in whole
+                    # degrees and the unit stops at its target + ~1 C: 2 always gets past it. Also settable from HA
+                    # (number `compensation_stop_gap`).
+                    cv.Optional(CONF_STOP_GAP, default=2): cv.All(
+                        cv.int_, cv.Range(min=1, max=3)
+                    ),
+                    # Power off (enabled by the switch `compensation_power_off`): after power_off_delay at the stop
+                    # level with the room still power_off_threshold past the target, the AC is switched off; back on
+                    # when the room is within power_on_threshold of the target, after at least power_off_min_time.
+                    cv.Optional(CONF_POWER_OFF_THRESHOLD, default=0.5): cv.All(
+                        cv.float_, cv.Range(min=0.1, max=3.0)
+                    ),
+                    cv.Optional(CONF_POWER_ON_THRESHOLD, default=0.0): cv.All(
+                        cv.float_, cv.Range(min=0.0, max=2.0)
+                    ),
+                    cv.Optional(
+                        CONF_POWER_OFF_DELAY, default="10min"
+                    ): cv.All(
+                        cv.positive_time_period_milliseconds,
+                        cv.Range(min=cv.TimePeriod(minutes=1)),
+                    ),
+                    cv.Optional(
+                        CONF_POWER_OFF_MIN_TIME, default="5min"
+                    ): cv.All(
+                        cv.positive_time_period_milliseconds,
+                        cv.Range(min=cv.TimePeriod(minutes=3)),
+                    ),
+                    # Placeholder target (30 heat, 18 cool) written before switching off, so that an IR remote key
+                    # pressed while the AC is kept off is always recognised
+                    cv.Optional(CONF_POWER_OFF_PLACEHOLDER, default=True): cv.boolean,
                 }
             ),
             cv.Optional(
@@ -277,6 +347,7 @@ CONFIG_SCHEMA = cv.All(
     .extend(uart.UART_DEVICE_SCHEMA)
     .extend(cv.COMPONENT_SCHEMA),
     validate_visual,
+    validate_room_compensation,
 )
 
 
@@ -315,6 +386,16 @@ async def to_code(config):
                 compensation[CONF_BOOST_THRESHOLD],
                 compensation[CONF_STOP_THRESHOLD],
                 compensation[CONF_LEVEL_HOLD_TIME],
+            )
+        )
+        cg.add(var.set_compensation_stop_gap(compensation[CONF_STOP_GAP]))
+        cg.add(
+            var.set_compensation_power_off(
+                compensation[CONF_POWER_OFF_THRESHOLD],
+                compensation[CONF_POWER_ON_THRESHOLD],
+                compensation[CONF_POWER_OFF_DELAY],
+                compensation[CONF_POWER_OFF_MIN_TIME],
+                compensation[CONF_POWER_OFF_PLACEHOLDER],
             )
         )
 

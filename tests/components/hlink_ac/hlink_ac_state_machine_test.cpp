@@ -837,4 +837,88 @@ TEST_F(HlinkAcStateMachineTest, BootPollingTimedOutCycleRetriesToInit) {
   EXPECT_EQ(this->ac_.state(), READ_FEATURE_RESPONSE);
 }
 
+// ----- Register probe (Revision 5) -----
+
+TEST_F(HlinkAcStateMachineTest, ProbeReadsAddressesOneSecondApartWhileIdle) {
+  text_sensor::TextSensor probe_sensor;
+  this->ac_.set_text_sensor(TextSensorType::PROBE, &probe_sensor);
+  this->ac_.probe("0007,0008");
+
+  this->ac_.loop();
+  ASSERT_EQ(this->ac_.state(), REQUEST_NEXT_STATUS_FEATURE);
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "MT P=0007 C=FFF8\r");
+  this->inject_response_and_step("OK P=0040 C=FFBF\r");
+  EXPECT_EQ(this->ac_.state(), IDLE);
+  EXPECT_EQ(probe_sensor.state, "0007=OK 0040");
+
+  // Not before one second
+  this->ac_.advance_current_time_ms_for_test(500);
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.state(), IDLE);
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "");
+
+  this->ac_.advance_current_time_ms_for_test(500);
+  this->ac_.loop();
+  ASSERT_EQ(this->ac_.state(), REQUEST_NEXT_STATUS_FEATURE);
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "MT P=0008 C=FFF7\r");
+  this->inject_response_and_step(build_response_frame_string("NG", {0x00}));
+  EXPECT_EQ(this->ac_.state(), IDLE);
+  EXPECT_EQ(probe_sensor.state, "0008=NG");
+
+  // List done, no repeat: nothing else is sent
+  this->ac_.advance_current_time_ms_for_test(5000);
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.state(), IDLE);
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "");
+}
+
+TEST_F(HlinkAcStateMachineTest, ProbeRepeatsTheListAfterThePeriod) {
+  this->ac_.probe("0007@5");
+  this->ac_.loop();
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "MT P=0007 C=FFF8\r");
+  this->inject_response_and_step("OK P=0040 C=FFBF\r");
+
+  this->ac_.advance_current_time_ms_for_test(3000);
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.state(), IDLE);
+
+  this->ac_.advance_current_time_ms_for_test(2000);
+  this->ac_.loop();
+  ASSERT_EQ(this->ac_.state(), REQUEST_NEXT_STATUS_FEATURE);
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "MT P=0007 C=FFF8\r");
+}
+
+TEST_F(HlinkAcStateMachineTest, ProbeStopCancelsTheList) {
+  this->ac_.probe("0007,0008@10");
+  this->ac_.probe("stop");
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.state(), IDLE);
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "");
+}
+
+TEST_F(HlinkAcStateMachineTest, ProbeWaitsForPendingActions) {
+  this->ac_.probe("0007");
+  this->ac_.enqueue_request_for_test(
+      HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, 0x01));
+  this->ac_.loop();
+  // The action goes first
+  EXPECT_EQ(this->ac_.state(), APPLY_REQUEST);
+}
+
+TEST_F(HlinkAcStateMachineTest, RawTargetIsKeptWhileOff) {
+  this->ac_.setup();
+  ASSERT_EQ(this->ac_.state(), INIT);
+  this->run_boot_cycle(this->boot_off_cycle_responses_);
+  ASSERT_TRUE(this->ac_.hlink_entity_status_.raw_target_temperature.has_value());
+  EXPECT_EQ(this->ac_.hlink_entity_status_.raw_target_temperature.value(), 0x16);
+}
+
 }  // namespace esphome::hlink_ac::testing

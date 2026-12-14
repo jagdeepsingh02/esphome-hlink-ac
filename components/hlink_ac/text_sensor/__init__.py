@@ -18,6 +18,7 @@ TextSensorTypeEnum = hlink_ac_ns.enum("TextSensorType", True)
 MODEL_NAME = "model_name"
 DEBUG = "debug"
 DEBUG_DISCOVERY = "debug_discovery"
+PROBE = "probe"
 
 CONF_ADDRESS = "address"
 
@@ -38,6 +39,11 @@ TEXT_SENSOR_TYPES = {
         }
     ),
     DEBUG_DISCOVERY: text_sensor.text_sensor_schema(
+        icon=ICON_BUG,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    # Results of the register probe (action climate.hlink_ac.probe), e.g. "0007=OK 0040"
+    PROBE: text_sensor.text_sensor_schema(
         icon=ICON_BUG,
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),

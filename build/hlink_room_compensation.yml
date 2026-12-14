@@ -1,0 +1,72 @@
+esphome:
+  name: hlink-dev-espidf-room-comp
+
+external_components:
+  - source: /components
+
+logger:
+  level: DEBUG
+
+esp32:
+  board: lolin_d32
+  framework:
+    type: esp-idf
+
+uart:
+  id: hitachi_bus
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+  parity: ODD
+
+sensor:
+  - platform: template
+    id: room_temperature
+    name: Room temperature
+    lambda: return 21.0f;
+    update_interval: 30s
+  - platform: hlink_ac
+    ac_target_temperature:
+      name: AC target temperature
+
+climate:
+  - platform: hlink_ac
+    id: hitachi_ac
+    name: "H-Link Test Climate Device"
+    room_temperature_sensor: room_temperature
+    room_compensation:
+      max_offset: 6
+      stop_gap: 2
+      power_off_threshold: 0.5
+      power_on_threshold: 0.0
+      power_off_delay: 10min
+      power_off_min_time: 5min
+      power_off_placeholder: true
+
+number:
+  - platform: hlink_ac
+    current_temperature_offset:
+      name: Current temperature offset
+    compensation_stop_gap:
+      name: Compensation stop gap
+
+switch:
+  - platform: hlink_ac
+    compensation_power_off:
+      name: Compensation power off
+
+text_sensor:
+  - platform: hlink_ac
+    probe:
+      name: H-Link probe
+
+text:
+  - platform: template
+    name: H-Link probe request
+    mode: text
+    optimistic: true
+    max_length: 100
+    set_action:
+      - climate.hlink_ac.probe:
+          id: hitachi_ac
+          request: !lambda return x;

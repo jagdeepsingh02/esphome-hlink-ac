@@ -19,6 +19,13 @@ template<typename... Ts> class HlinkAcSendHlinkCmd : public Action<Ts...>, publi
   }
 };
 
+template<typename... Ts> class HlinkAcProbe : public Action<Ts...>, public Parented<HlinkAc> {
+ public:
+  TEMPLATABLE_VALUE(std::string, request)
+
+  void play(Ts... x) override { this->parent_->probe(this->request_.value(x...)); }
+};
+
 template<typename... Ts> class ResetAirFilterCleanWarning : public Action<Ts...>, public Parented<HlinkAc> {
  public:
   void play(Ts... x) override { this->parent_->reset_air_filter_clean_warning(); }
