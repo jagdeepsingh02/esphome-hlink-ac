@@ -112,8 +112,7 @@ HlinkRequest HlinkAc::make_current_temp_request_() {
             if (raw_temperature.has_value()) {
               this->raw_indoor_temperature_ = static_cast<float>(static_cast<int16_t>(raw_temperature.value()));
               this->hlink_entity_status_.current_temperature =
-                  static_cast<float>(static_cast<int16_t>(raw_temperature.value())) +
-                  this->current_temperature_offset_;
+                  static_cast<float>(static_cast<int16_t>(raw_temperature.value())) + this->current_temperature_offset_;
             } else {
               this->raw_indoor_temperature_.reset();
               this->hlink_entity_status_.current_temperature.reset();
@@ -333,6 +332,17 @@ void HlinkAc::set_compensation_stop_gap(uint8_t stop_gap) {
   this->compensation_recompute_now_ = true;
 }
 
+void HlinkAc::set_compensation_boost_threshold(float boost_threshold) {
+  const float value = room_compensation::clamp_boost_threshold(boost_threshold);
+  if (std::isnan(value) || value == this->compensation_boost_threshold_) {
+    return;
+  }
+  ESP_LOGI(TAG, "Room compensation: boost threshold %.2f -> %.2f", this->compensation_boost_threshold_, value);
+  this->compensation_boost_threshold_ = value;
+  // Re-evaluated at the next AC sensor reading; the boost level still follows the hysteresis and the level hold time
+  this->compensation_recompute_now_ = true;
+}
+
 void HlinkAc::set_compensation_power_off_enabled(bool enabled) {
   if (enabled != this->compensation_power_off_enabled_) {
     ESP_LOGI(TAG, "Room compensation: power off %s", enabled ? "enabled" : "disabled");
@@ -433,6 +443,10 @@ void HlinkAc::send_compensated_target_(float target, bool silent) {
 void HlinkAc::update_room_compensation_() {
   if (!this->has_room_compensation_() || !this->is_compensation_eligible_()) {
     this->compensation_confirmer_.reset();
+    if (!this->compensation_paused_) {
+      // The missing room temperature time counts only while the compensation drives the AC (or keeps it off)
+      this->compensation_room_missing_since_ms_.reset();
+    }
     return;
   }
   // Wait until our own write is acknowledged and re-read, otherwise it would look like an external change.
@@ -461,17 +475,20 @@ void HlinkAc::update_room_compensation_() {
     }
   }
   const uint32_t now = this->current_time_ms();
-  const bool urgent = this->compensation_recompute_now_;
-  this->compensation_recompute_now_ = false;
-
   const climate::ClimateMode mode = this->hlink_entity_status_.mode.value();
   const float desired = this->compensation_desired_target_.value();
   const float sent = this->compensation_sent_target_.value();
   const float room = this->room_temperature_();
   if (std::isnan(room) || !this->raw_indoor_temperature_.has_value()) {
-    // No room reading: fall back to the plain behaviour (the desired target, unchanged).
-    this->compensation_boost_ = 0;
     this->compensation_confirmer_.reset();
+    // Right after a reboot the room temperature arrives only once Home Assistant is connected: until then (and for a
+    // short Home Assistant restart) the AC keeps the last target sent. The first calculation stays urgent.
+    if (!this->room_missing_too_long_(true)) {
+      return;
+    }
+    // Missing for too long: fall back to the plain behaviour (the desired target, unchanged).
+    this->compensation_recompute_now_ = false;
+    this->compensation_boost_ = 0;
     const float fallback = room_compensation::hlink_target(desired);
     if (sent != fallback) {
       ESP_LOGW(TAG, "Room compensation: no room temperature, sending desired target %.1f as %.0f", desired, fallback);
@@ -479,6 +496,10 @@ void HlinkAc::update_room_compensation_() {
     }
     return;
   }
+
+  this->room_missing_too_long_(false);
+  const bool urgent = this->compensation_recompute_now_;
+  this->compensation_recompute_now_ = false;
 
   // Boost level from the room error
   const float error = this->compensation_room_error_(room, mode);
@@ -536,6 +557,24 @@ void HlinkAc::update_room_compensation_() {
            this->compensation_boost_, desired);
   this->compensation_confirmer_.reset();
   this->send_compensated_target_(target, true);
+}
+
+bool HlinkAc::room_missing_too_long_(bool missing) {
+  if (!missing) {
+    if (this->compensation_room_missing_since_ms_.has_value()) {
+      ESP_LOGI(TAG, "Room compensation: room temperature available");
+      this->compensation_room_missing_since_ms_.reset();
+    }
+    return false;
+  }
+  const uint32_t now = this->current_time_ms();
+  if (!this->compensation_room_missing_since_ms_.has_value()) {
+    ESP_LOGI(TAG, "Room compensation: waiting for the room temperature, keeping the AC as it is for up to %lus",
+             ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS / 1000);
+    this->compensation_room_missing_since_ms_ = now;
+  }
+  return room_compensation::room_missing_too_long(now - this->compensation_room_missing_since_ms_.value(),
+                                                  ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS);
 }
 
 void HlinkAc::update_compensation_stop_level_since_(uint32_t now) {
@@ -724,6 +763,13 @@ void HlinkAc::update_compensation_pause_() {
     return;
   }
   const float room = this->room_temperature_();
+  // No room temperature (Home Assistant not connected yet after a reboot, or restarting): keep the AC off for the
+  // grace time before giving it back without the compensation.
+  const bool room_missing = std::isnan(room);
+  const bool room_missing_too_long = this->room_missing_too_long_(room_missing);
+  if (room_missing && !room_missing_too_long) {
+    return;
+  }
   const float error = std::isnan(room) || !this->compensation_desired_target_.has_value()
                           ? NAN
                           : this->compensation_room_error_(room, this->compensation_pause_mode_);
@@ -1032,8 +1078,7 @@ void HlinkAc::loop() {
                this->status_.current_request->request_frame.type == HlinkRequestFrame::Type::MT ? "MT" : "ST",
                this->status_.current_request->request_frame.p.address,
                this->status_.current_request->request_frame.p.data.has_value()
-                   ? esphome::format_hex_pretty_to(
-                         hex_buf, this->status_.current_request->request_frame.p.data.value())
+                   ? esphome::format_hex_pretty_to(hex_buf, this->status_.current_request->request_frame.p.data.value())
                    : "none");
       auto timeout_callback = this->status_.current_request->timeout_callback;
       if (timeout_callback != nullptr) {

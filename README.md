@@ -231,7 +231,7 @@ Behaviour:
 - The optional diagnostic sensor `ac_target_temperature` (sensor platform `hlink_ac`) shows the target actually set on the AC: the gap is `ac_target_temperature - indoor_temperature`.
 - A target changed on the IR remote becomes the new user target.
 - Automatic corrections do not trigger the beeper.
-- If the room sensor is unavailable, the user target is sent rounded to a whole degree. A fractional target set in another mode (`DRY`, `HEAT_COOL`) is rounded too.
+- If the room sensor is unavailable, the AC first keeps the last target sent (and stays off if the compensation switched it off): right after a reboot the room temperature arrives only once Home Assistant is connected, and a Home Assistant restart takes a minute or two. After 5 minutes without it, the user target is sent rounded to a whole degree. A fractional target set in another mode (`DRY`, `HEAT_COOL`) is rounded too.
 - With `remember_target_temperatures`, the user target (not the shifted one) is remembered.
 
 The climate `current_temperature_offset` can also be set from Home Assistant with the number platform (stored on the device; the climate key is the initial value). It applies to the climate current temperature only, when it shows the indoor unit sensor:
@@ -243,6 +243,8 @@ number:
       name: Current Temperature Offset
     compensation_stop_gap: # Optional. Sets stop_gap from Home Assistant (1..3, stored on the device)
       name: Compensation Stop Gap
+    compensation_boost_threshold: # Optional. Sets boost_threshold from Home Assistant (0.1..3, step 0.1, stored on the device)
+      name: Compensation Boost Threshold
 ```
 
 #### Power off past the target

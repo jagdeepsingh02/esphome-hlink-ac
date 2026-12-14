@@ -49,6 +49,8 @@ number:
       name: Current temperature offset
     compensation_stop_gap:
       name: Compensation stop gap
+    compensation_boost_threshold:
+      name: Compensation boost threshold
 
 switch:
   - platform: hlink_ac

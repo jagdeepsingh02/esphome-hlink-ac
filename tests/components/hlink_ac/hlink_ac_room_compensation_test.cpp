@@ -228,6 +228,51 @@ TEST(HlinkRoomCompensationTest, PowerOnRightAwayWithoutRoomReading) {
   EXPECT_TRUE(should_power_on(NAN, 0.0f, 0, MIN_OFF_MS));
 }
 
+// ----- Boost threshold set from Home Assistant -----
+
+using room_compensation::clamp_boost_threshold;
+
+TEST(HlinkRoomCompensationTest, BoostThresholdKeptWithinRange) {
+  EXPECT_FLOAT_EQ(clamp_boost_threshold(0.5f), 0.5f);
+  EXPECT_FLOAT_EQ(clamp_boost_threshold(0.0f), ROOM_COMPENSATION_MIN_BOOST_THRESHOLD);
+  EXPECT_FLOAT_EQ(clamp_boost_threshold(-1.0f), ROOM_COMPENSATION_MIN_BOOST_THRESHOLD);
+  EXPECT_FLOAT_EQ(clamp_boost_threshold(5.0f), ROOM_COMPENSATION_MAX_BOOST_THRESHOLD);
+  EXPECT_TRUE(std::isnan(clamp_boost_threshold(NAN)));
+}
+
+TEST(HlinkRoomCompensationTest, BoostThresholdInTenthsOfADegree) {
+  EXPECT_FLOAT_EQ(clamp_boost_threshold(0.54f), 0.5f);
+  EXPECT_FLOAT_EQ(clamp_boost_threshold(0.56f), 0.6f);
+}
+
+TEST(HlinkRoomCompensationTest, LowerBoostThresholdBoostsEarlier) {
+  // Room 0.6 short of the target: level 0 with the default 1.0, boost +1 with 0.5
+  EXPECT_EQ(level_for_error(0.6f, 1.0f, STOP_THRESHOLD, MAX_BOOST), 0);
+  EXPECT_EQ(level_for_error(0.6f, clamp_boost_threshold(0.5f), STOP_THRESHOLD, MAX_BOOST), 1);
+}
+
+// ----- Room temperature missing (reboot before Home Assistant is connected, Home Assistant restart) -----
+
+using room_compensation::room_missing_too_long;
+
+TEST(HlinkRoomCompensationTest, RoomMissingHoldsWithinGraceTime) {
+  // A reboot gets the room temperature a few seconds after the first AC reading: nothing is written meanwhile
+  EXPECT_FALSE(room_missing_too_long(0, ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS));
+  EXPECT_FALSE(room_missing_too_long(5000, ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS));
+  EXPECT_FALSE(
+      room_missing_too_long(ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS - 1, ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS));
+}
+
+TEST(HlinkRoomCompensationTest, RoomMissingFallsBackAfterGraceTime) {
+  EXPECT_TRUE(room_missing_too_long(ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS, ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS));
+  EXPECT_TRUE(room_missing_too_long(3600000, ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS));
+}
+
+TEST(HlinkRoomCompensationTest, RoomMissingGraceCoversHomeAssistantRestart) {
+  // Home Assistant restarts in one to two minutes: well within the grace time
+  EXPECT_GE(ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS, 180000u);
+}
+
 // ----- IR remote recognition while the AC is kept off -----
 
 using room_compensation::AcSettingsSnapshot;

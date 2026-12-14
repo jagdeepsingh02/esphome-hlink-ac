@@ -59,6 +59,13 @@ constexpr uint32_t ROOM_COMPENSATION_LOG_INTERVAL_MS = 30000;
 constexpr uint8_t ROOM_COMPENSATION_DEFAULT_STOP_GAP = 2;
 constexpr uint8_t ROOM_COMPENSATION_MIN_STOP_GAP = 1;
 constexpr uint8_t ROOM_COMPENSATION_MAX_STOP_GAP = 3;
+// Room error (C short of the target) from which the gap becomes +1, also settable from Home Assistant
+constexpr float ROOM_COMPENSATION_MIN_BOOST_THRESHOLD = 0.1f;
+constexpr float ROOM_COMPENSATION_MAX_BOOST_THRESHOLD = 3.0f;
+// Room temperature missing (Home Assistant not connected yet after a reboot, restarting, sensor unavailable): the
+// compensation keeps what it has (last target sent, AC kept off) and acts without it only once it has been missing
+// this long. Avoids writing the desired target to the AC for the few seconds after every boot.
+constexpr uint32_t ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS = 300000;
 // Targets written before the compensation switches the AC off. The IR remote sends its whole state (target included)
 // with every key, so a remote key pressed while the AC is kept off replaces them and can be told apart.
 constexpr float ROOM_COMPENSATION_PLACEHOLDER_HEAT = 30.0f;
@@ -115,6 +122,23 @@ inline int8_t gap_for_level(int8_t level, uint8_t stop_gap) {
   return level < 0 ? static_cast<int8_t>(-static_cast<int8_t>(stop_gap)) : level;
 }
 
+// Boost threshold set from Home Assistant: kept within the YAML range, in steps of 0.1 C.
+inline float clamp_boost_threshold(float boost_threshold) {
+  if (std::isnan(boost_threshold)) {
+    return NAN;
+  }
+  float value = std::round(boost_threshold * 10.0f) / 10.0f;
+  if (value < ROOM_COMPENSATION_MIN_BOOST_THRESHOLD) {
+    value = ROOM_COMPENSATION_MIN_BOOST_THRESHOLD;
+  } else if (value > ROOM_COMPENSATION_MAX_BOOST_THRESHOLD) {
+    value = ROOM_COMPENSATION_MAX_BOOST_THRESHOLD;
+  }
+  return value;
+}
+
+// Room temperature missing for missing_ms: hold (write nothing) until grace_ms, then act without it.
+inline bool room_missing_too_long(uint32_t missing_ms, uint32_t grace_ms) { return missing_ms >= grace_ms; }
+
 // Power off: the stop level has been held for power_off_delay and the room is still at least power_off_threshold past
 // the target (error <= -threshold). In a multi-split the stopped indoor unit still gets some hot gas and its fan keeps
 // running, so the room may keep warming up at the stop level.
@@ -124,7 +148,8 @@ inline bool should_power_off(int8_t level, float error, float power_off_threshol
 }
 
 // Power back on: the room is back within power_on_threshold of the target and the AC has been off for at least
-// min_off_ms. Without a room reading there is nothing to decide on: the AC is given back right away.
+// min_off_ms. Without a room reading there is nothing to decide on: the AC is given back (the caller waits
+// ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS first, so that a reboot or a Home Assistant restart does not switch it on).
 inline bool should_power_on(float error, float power_on_threshold, uint32_t off_ms, uint32_t min_off_ms) {
   if (std::isnan(error)) {
     return true;
@@ -734,6 +759,9 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   // Room compensation: distance from the AC sensor at the stop level (1-3) and power off on/off.
   void set_compensation_stop_gap(uint8_t stop_gap);
   uint8_t get_compensation_stop_gap() const { return this->compensation_stop_gap_; }
+  // Room compensation: room error (C short of the target) from which the gap becomes +1 (0.1-3.0).
+  void set_compensation_boost_threshold(float boost_threshold);
+  float get_compensation_boost_threshold() const { return this->compensation_boost_threshold_; }
   void set_compensation_power_off_enabled(bool enabled);
   void set_compensation_power_off(float power_off_threshold, float power_on_threshold, uint32_t power_off_delay_ms,
                                   uint32_t power_off_min_time_ms, bool placeholder);
@@ -775,6 +803,8 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   bool suppress_next_beep_{false};
   // Distance from the AC sensor sent at the stop level
   uint8_t compensation_stop_gap_{ROOM_COMPENSATION_DEFAULT_STOP_GAP};
+  // Since when the room temperature (or the AC sensor) is missing, unset while both are known
+  optional<uint32_t> compensation_room_missing_since_ms_;
   // Since when the stop level is held (unset at the other levels)
   optional<uint32_t> compensation_stop_level_since_ms_;
   // ----- Room compensation power off ("pause": the compensation switched the AC off) -----
@@ -797,6 +827,8 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   // The power off switch was turned off during the pause: power on at the next polling cycle
   bool compensation_pause_resume_requested_{false};
   void update_compensation_stop_level_since_(uint32_t now);
+  // Tracks since when the room temperature is missing; true once it has been missing for the grace time.
+  bool room_missing_too_long_(bool missing);
   void enter_compensation_pause_(climate::ClimateMode mode, float error);
   void resume_from_compensation_pause_(const char *reason);
   void end_compensation_pause_(const char *reason);

@@ -19,12 +19,17 @@ CurrentTemperatureOffsetNumber = hlink_ac_ns.class_(
 CompensationStopGapNumber = hlink_ac_ns.class_(
     "CompensationStopGapNumber", number.Number, cg.Component
 )
+CompensationBoostThresholdNumber = hlink_ac_ns.class_(
+    "CompensationBoostThresholdNumber", number.Number, cg.Component
+)
 
 CONF_CURRENT_TEMPERATURE_OFFSET = "current_temperature_offset"
 CONF_COMPENSATION_STOP_GAP = "compensation_stop_gap"
+CONF_COMPENSATION_BOOST_THRESHOLD = "compensation_boost_threshold"
 
 ICON_THERMOMETER_OFFSET = "mdi:thermometer-plus"
 ICON_STOP_GAP = "mdi:thermometer-minus"
+ICON_BOOST_THRESHOLD = "mdi:thermometer-chevron-up"
 
 # Offset applied to the climate current temperature (indoor unit sensor) when no room sensor is shown.
 # The value set from Home Assistant is stored on the device; the climate `current_temperature_offset`
@@ -46,6 +51,15 @@ CONFIG_SCHEMA = cv.Schema(
             entity_category=ENTITY_CATEGORY_CONFIG,
             unit_of_measurement=UNIT_CELSIUS,
         ).extend(cv.COMPONENT_SCHEMA),
+        # Room compensation: room error (degrees short of the target) from which the gap becomes +1 (0.1-3.0). The
+        # value set from Home Assistant is stored on the device; `room_compensation: boost_threshold` is the initial
+        # value.
+        cv.Optional(CONF_COMPENSATION_BOOST_THRESHOLD): number.number_schema(
+            CompensationBoostThresholdNumber,
+            icon=ICON_BOOST_THRESHOLD,
+            entity_category=ENTITY_CATEGORY_CONFIG,
+            unit_of_measurement=UNIT_CELSIUS,
+        ).extend(cv.COMPONENT_SCHEMA),
     }
 )
 
@@ -60,5 +74,10 @@ async def to_code(config):
 
     if conf := config.get(CONF_COMPENSATION_STOP_GAP):
         num = await number.new_number(conf, min_value=1, max_value=3, step=1)
+        await cg.register_component(num, conf)
+        await cg.register_parented(num, parent)
+
+    if conf := config.get(CONF_COMPENSATION_BOOST_THRESHOLD):
+        num = await number.new_number(conf, min_value=0.1, max_value=3.0, step=0.1)
         await cg.register_component(num, conf)
         await cg.register_parented(num, parent)
