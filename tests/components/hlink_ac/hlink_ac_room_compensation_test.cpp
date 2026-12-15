@@ -393,4 +393,63 @@ TEST(HlinkProbeTest, RejectsMoreThanSixteenAddresses) {
   EXPECT_FALSE(probe::parse_request(list, request, error));
 }
 
+// ----- Revision 7: compensation state text, H-Link watchdog -----
+
+using room_compensation::compensation_state_text;
+using room_compensation::CompensationStateInputs;
+
+static CompensationStateInputs heating_inputs(int8_t level) {
+  CompensationStateInputs in;
+  in.has_status = true;
+  in.power_on = true;
+  in.mode = climate::ClimateMode::CLIMATE_MODE_HEAT;
+  in.eligible = true;
+  in.level = level;
+  return in;
+}
+
+TEST(HlinkRoomCompensationTest, StateTextFollowsTheLevel) {
+  EXPECT_EQ(compensation_state_text(heating_inputs(0)), "normal");
+  EXPECT_EQ(compensation_state_text(heating_inputs(-1)), "stop");
+  EXPECT_EQ(compensation_state_text(heating_inputs(1)), "boost +1");
+  EXPECT_EQ(compensation_state_text(heating_inputs(2)), "boost +2");
+}
+
+TEST(HlinkRoomCompensationTest, StateTextWhenInactive) {
+  CompensationStateInputs in = heating_inputs(0);
+  in.mode = climate::ClimateMode::CLIMATE_MODE_HEAT_COOL;
+  in.eligible = false;
+  EXPECT_EQ(compensation_state_text(in), "inactive (mode AUTO)");
+  in.mode = climate::ClimateMode::CLIMATE_MODE_HEAT;  // HEAT with the away target
+  EXPECT_EQ(compensation_state_text(in), "inactive (away)");
+  in.power_on = false;
+  EXPECT_EQ(compensation_state_text(in), "inactive (AC off)");
+  in.has_status = false;
+  EXPECT_EQ(compensation_state_text(in), "starting");
+}
+
+TEST(HlinkRoomCompensationTest, StateTextWithoutRoomTemperature) {
+  CompensationStateInputs in = heating_inputs(0);
+  in.room_missing = true;
+  EXPECT_EQ(compensation_state_text(in), "waiting for room temperature");
+  in.room_missing_too_long = true;
+  EXPECT_EQ(compensation_state_text(in), "no room temperature (desired target sent)");
+}
+
+TEST(HlinkRoomCompensationTest, StateTextPausedAndLinkLostWin) {
+  CompensationStateInputs in = heating_inputs(-1);
+  in.power_on = false;
+  in.paused = true;
+  EXPECT_EQ(compensation_state_text(in), "paused (AC off)");
+  in.link_lost = true;
+  EXPECT_EQ(compensation_state_text(in), "H-Link lost");
+}
+
+TEST(HlinkRoomCompensationTest, LinkLostOnlyAfterTheTimeout) {
+  EXPECT_FALSE(hlink_link_lost(1000 + 119999, 1000, 120000));
+  EXPECT_TRUE(hlink_link_lost(1000 + 120000, 1000, 120000));
+  // millis() wraps after ~49 days
+  EXPECT_FALSE(hlink_link_lost(1000, 0xFFFFFF00U, 120000));
+}
+
 }  // namespace esphome::hlink_ac::testing

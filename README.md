@@ -104,6 +104,7 @@ climate:
     reference_temperature: 25 # Optional. Center point (°C) for target temperature in HEAT_COOL (auto) mode. Settable range is ±3°C around this value. Defaults to 25.
     remember_target_temperatures: false # Optional. Defaults to false. Remembers the last target temperature set by the user per mode and writes it back when the AC is turned on.
     current_temperature_offset: 0 # Optional. Defaults to 0. Correction in °C (-10..10) added to the climate current temperature reported by the AC (e.g. -3 if the indoor unit sensor reads 3°C warmer than the room). The indoor_temperature sensor keeps the raw reading; it does not change how the AC regulates.
+    hlink_timeout: 2min # Optional. Defaults to 2min (30s..60min). With no reply from the AC for this long, hlink_connected turns off and the values read from the AC are shown as unknown.
 
 switch:
   - platform: hlink_ac
@@ -120,11 +121,17 @@ sensor:
       name: Outdoor Temperature # Available only when device is active
     ac_target_temperature:
       name: AC Target Temperature # Optional, diagnostic. Target actually set on the AC (shifted by room compensation)
+    hlink_timeouts:
+      name: H-Link Timeouts # Optional, diagnostic. Requests the AC did not answer since boot (published at most once a minute)
+    hlink_errors:
+      name: H-Link Errors # Optional, diagnostic. NG and invalid replies since boot (published at most once a minute)
 
 binary_sensor:
   - platform: hlink_ac
     air_filter_warning:
       name: Air Filter Cleaning Required
+    hlink_connected:
+      name: H-Link Connected # Optional, diagnostic. Off when the AC has not replied for hlink_timeout
 
 button:
   - platform: hlink_ac
@@ -231,6 +238,7 @@ Behaviour:
 - The optional diagnostic sensor `ac_target_temperature` (sensor platform `hlink_ac`) shows the target actually set on the AC: the gap is `ac_target_temperature - indoor_temperature`.
 - A target changed on the IR remote becomes the new user target.
 - Automatic corrections do not trigger the beeper.
+- Optional diagnostics: sensor `compensation_level` (-1 stop, 0 normal, +1.. boost; unknown while the compensation is inactive) and text sensor `compensation_state` (`normal`, `stop`, `boost +1`, `paused (AC off)`, `inactive (mode AUTO)`, `waiting for room temperature`, `H-Link lost`, ...), both under the `hlink_ac` platform.
 - If the room sensor is unavailable, the AC first keeps the last target sent (and stays off if the compensation switched it off): right after a reboot the room temperature arrives only once Home Assistant is connected, and a Home Assistant restart takes a minute or two. After 5 minutes without it, the user target is sent rounded to a whole degree. A fractional target set in another mode (`DRY`, `HEAT_COOL`) is rounded too.
 - With `remember_target_temperatures`, the user target (not the shifted one) is remembered.
 
@@ -261,6 +269,8 @@ The IR remote sends its whole state (mode, fan, target, swing) with every key. B
 - any remote key while it is off (also "off"): the user wants it off. The compensation leaves it off and Home Assistant shows `OFF`.
 
 Set `power_off_placeholder: false` if your AC does not keep a target written while it is on and then switched off: the remote is then recognised only when it changes one of the values.
+
+Some indoor units stop answering H-Link a few minutes after being switched off (seen after ~9 minutes on one RAK-25RPD, while another unit on the same outdoor unit kept answering; a missing ground on the H-Link control pin 6 is a likely cause, see lumixen/esphome-hlink-ac#44). Such a unit can then only be switched on from its button or the IR remote. Test it first: switch the AC off from Home Assistant and watch `hlink_connected` for 15 minutes. If the H-Link is lost while the compensation keeps the AC off, the `compensation_power_off` switch turns itself off.
 
 ```yaml
 switch:

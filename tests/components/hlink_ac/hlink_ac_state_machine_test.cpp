@@ -921,4 +921,112 @@ TEST_F(HlinkAcStateMachineTest, RawTargetIsKeptWhileOff) {
   EXPECT_EQ(this->ac_.hlink_entity_status_.raw_target_temperature.value(), 0x16);
 }
 
+// ----- Revision 7: switch-off without the mode, H-Link watchdog, counters -----
+
+TEST_F(HlinkAcStateMachineTest, ControlOffSendsOnlyThePowerState) {
+  this->ac_.setup();
+  this->run_boot_cycle(this->boot_cool_cycle_responses_);
+  this->finish_boot_cycle_to_idle();
+  this->uart_.take_tx_as_string();
+
+  this->ac_.control(this->ac_.make_call().set_mode(climate::ClimateMode::CLIMATE_MODE_OFF));
+  this->ac_.loop();  // pending requests -> APPLY_REQUEST
+  EXPECT_EQ(this->ac_.state(), APPLY_REQUEST);
+
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "ST P=0000,00 C=FFFF\r");  // set POWER_STATE: off, and nothing else
+  this->inject_response_and_step(ACK_OK_FRAME);
+  // No mode write follows: the AC keeps its mode (COOL) for the next switch-on from its button or remote
+  EXPECT_EQ(this->ac_.state(), REQUEST_NEXT_STATUS_FEATURE);
+  EXPECT_EQ(this->ac_.mode, climate::ClimateMode::CLIMATE_MODE_OFF);
+  EXPECT_TRUE(std::isnan(this->ac_.target_temperature));
+}
+
+TEST_F(HlinkAcStateMachineTest, ControlOnStillSendsPowerAndMode) {
+  this->ac_.setup();
+  this->run_boot_cycle(this->boot_off_cycle_responses_);
+  this->finish_boot_cycle_to_idle();
+  this->uart_.take_tx_as_string();
+
+  this->ac_.control(this->ac_.make_call().set_mode(climate::ClimateMode::CLIMATE_MODE_HEAT));
+  this->ac_.loop();
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "ST P=0000,01 C=FFFE\r");  // set POWER_STATE: on
+  this->inject_response_and_step(ACK_OK_FRAME);
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->uart_.take_tx_as_string(), "ST P=0001,0010 C=FFEE\r");  // set MODE: heat
+}
+
+TEST_F(HlinkAcStateMachineTest, HlinkConnectedAfterTheFirstReply) {
+  this->ac_.setup();
+  EXPECT_FALSE(this->ac_.is_hlink_connected().has_value());
+  this->run_boot_cycle(this->boot_cool_cycle_responses_);
+  this->finish_boot_cycle_to_idle();
+  ASSERT_TRUE(this->ac_.is_hlink_connected().has_value());
+  EXPECT_TRUE(this->ac_.is_hlink_connected().value());
+}
+
+TEST_F(HlinkAcStateMachineTest, HlinkLostAfterTheTimeoutAndBackWithTheNextReply) {
+  this->ac_.set_hlink_timeout(120000);
+  this->ac_.setup();
+  this->run_boot_cycle(this->boot_cool_cycle_responses_);
+  this->finish_boot_cycle_to_idle();
+  ASSERT_TRUE(this->ac_.is_hlink_connected().value());
+  EXPECT_FALSE(std::isnan(this->ac_.current_temperature));
+
+  // Still connected just before the timeout
+  this->ac_.advance_current_time_ms_for_test(119000);
+  this->ac_.loop();
+  EXPECT_TRUE(this->ac_.is_hlink_connected().value());
+
+  // Silent for the whole timeout: lost, and the values read from the AC are no longer shown
+  this->ac_.advance_current_time_ms_for_test(1000);
+  this->ac_.loop();
+  EXPECT_FALSE(this->ac_.is_hlink_connected().value());
+  EXPECT_TRUE(std::isnan(this->ac_.current_temperature));
+
+  // Any reply brings it back
+  this->ac_.request_status_update_for_test();
+  this->send_poll_request_and_assert("MT P=0000 C=FFFF\r");
+  this->inject_response_and_step("OK P=01 C=FFFE\r");
+  this->ac_.loop();
+  EXPECT_TRUE(this->ac_.is_hlink_connected().value());
+}
+
+TEST_F(HlinkAcStateMachineTest, HlinkLostWhenTheAcNeverRepliesAfterBoot) {
+  this->ac_.set_hlink_timeout(120000);
+  this->ac_.setup();
+  this->ac_.advance_current_time_ms_for_test(120000);
+  this->ac_.loop();
+  ASSERT_TRUE(this->ac_.is_hlink_connected().has_value());
+  EXPECT_FALSE(this->ac_.is_hlink_connected().value());
+  // No climate state was ever read: nothing is published
+  EXPECT_EQ(this->publish_count_, 0);
+}
+
+TEST_F(HlinkAcStateMachineTest, NgReplyCountsAsErrorButKeepsTheLinkAlive) {
+  this->ac_.request_status_update_for_test();
+  this->send_poll_request_and_assert("MT P=0000 C=FFFF\r");
+  this->inject_response_and_step("NG P=01 C=FFFE\r");  // NG with a valid checksum, as sent by the AC
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.get_hlink_errors(), 1U);
+  ASSERT_TRUE(this->ac_.is_hlink_connected().has_value());
+  EXPECT_TRUE(this->ac_.is_hlink_connected().value());
+}
+
+TEST_F(HlinkAcStateMachineTest, TimeoutIsCounted) {
+  this->ac_.set_low_priority_request_for_test({HlinkRequestFrame::Type::MT, {FeatureType::MODEL_NAME}});
+  this->ac_.loop();
+  this->advance_for_next_send();
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.state(), READ_FEATURE_RESPONSE);
+  EXPECT_EQ(this->ac_.get_hlink_timeouts(), 0U);
+  this->ac_.advance_current_time_ms_for_test(501);
+  this->ac_.loop();
+  EXPECT_EQ(this->ac_.get_hlink_timeouts(), 1U);
+}
+
 }  // namespace esphome::hlink_ac::testing

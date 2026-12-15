@@ -28,12 +28,24 @@ sensor:
   - platform: hlink_ac
     ac_target_temperature:
       name: AC target temperature
+    hlink_timeouts:
+      name: H-Link timeouts
+    hlink_errors:
+      name: H-Link errors
+    compensation_level:
+      name: Compensation level
+
+binary_sensor:
+  - platform: hlink_ac
+    hlink_connected:
+      name: H-Link connected
 
 climate:
   - platform: hlink_ac
     id: hitachi_ac
     name: "H-Link Test Climate Device"
     room_temperature_sensor: room_temperature
+    hlink_timeout: 2min
     room_compensation:
       max_offset: 6
       stop_gap: 2
@@ -61,6 +73,8 @@ text_sensor:
   - platform: hlink_ac
     probe:
       name: H-Link probe
+    compensation_state:
+      name: Compensation state
 
 text:
   - platform: template

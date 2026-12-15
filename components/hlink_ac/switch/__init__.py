@@ -64,3 +64,4 @@ async def to_code(config):
         sw_var = await switch.new_switch(conf)
         await cg.register_component(sw_var, conf)
         await cg.register_parented(sw_var, parent)
+        cg.add(parent.set_compensation_power_off_switch(sw_var))

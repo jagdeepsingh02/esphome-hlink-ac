@@ -19,11 +19,13 @@ MODEL_NAME = "model_name"
 DEBUG = "debug"
 DEBUG_DISCOVERY = "debug_discovery"
 PROBE = "probe"
+COMPENSATION_STATE = "compensation_state"
 
 CONF_ADDRESS = "address"
 
 ICON_BUG = "mdi:bug"
 ICON_INFORMATION = "mdi:information-outline"
+ICON_THERMOSTAT = "mdi:thermostat-auto"
 
 TEXT_SENSOR_TYPES = {
     MODEL_NAME: text_sensor.text_sensor_schema(
@@ -45,6 +47,11 @@ TEXT_SENSOR_TYPES = {
     # Results of the register probe (action climate.hlink_ac.probe), e.g. "0007=OK 0040"
     PROBE: text_sensor.text_sensor_schema(
         icon=ICON_BUG,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    # What the room compensation is doing: normal, stop, boost +1, paused (AC off), H-Link lost, ...
+    COMPENSATION_STATE: text_sensor.text_sensor_schema(
+        icon=ICON_THERMOSTAT,
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
 }

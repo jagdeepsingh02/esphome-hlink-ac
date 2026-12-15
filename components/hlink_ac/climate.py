@@ -35,6 +35,7 @@ SendHlinkCmdResultConstRef = SendHlinkCmdResult.operator("ref").operator("const"
 
 CONF_HLINK_AC_ID = "hlink_ac_id"
 CONF_STATUS_UPDATE_INTERVAL = "status_update_interval"
+CONF_HLINK_TIMEOUT = "hlink_timeout"
 CONF_REFERENCE_TEMPERATURE = "reference_temperature"
 CONF_REMEMBER_TARGET_TEMPERATURES = "remember_target_temperatures"
 CONF_CURRENT_TEMPERATURE_OFFSET = "current_temperature_offset"
@@ -335,6 +336,12 @@ CONFIG_SCHEMA = cv.All(
                 CONF_STATUS_UPDATE_INTERVAL,
                 default="5000",
             ): cv.All(cv.uint32_t, cv.Range(min=100, max=60000)),
+            # H-Link watchdog: with no reply from the AC for this long, the binary sensor hlink_connected turns off
+            # and the values read from the AC are shown as unknown
+            cv.Optional(CONF_HLINK_TIMEOUT, default="2min"): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(min=cv.TimePeriod(seconds=30), max=cv.TimePeriod(minutes=60)),
+            ),
             cv.Optional(CONF_ON_SEND_HLINK_CMD_RESULT): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
@@ -371,6 +378,7 @@ async def to_code(config):
     await climate.register_climate(var, config)
 
     cg.add(var.set_status_update_interval(config[CONF_STATUS_UPDATE_INTERVAL]))
+    cg.add(var.set_hlink_timeout(config[CONF_HLINK_TIMEOUT]))
     cg.add(var.set_reference_temperature(config[CONF_REFERENCE_TEMPERATURE]))
     cg.add(var.set_remember_target_temperatures(config[CONF_REMEMBER_TARGET_TEMPERATURES]))
     cg.add(var.set_current_temperature_offset(config[CONF_CURRENT_TEMPERATURE_OFFSET]))

@@ -1,7 +1,7 @@
 import esphome.codegen as cg
 from esphome.components import binary_sensor
 import esphome.config_validation as cv
-from esphome.const import ENTITY_CATEGORY_DIAGNOSTIC
+from esphome.const import DEVICE_CLASS_CONNECTIVITY, ENTITY_CATEGORY_DIAGNOSTIC
 
 from ..climate import (
     CONF_HLINK_AC_ID,
@@ -13,12 +13,18 @@ CODEOWNERS = ["@lumixen"]
 BinarySensorTypeEnum = hlink_ac_ns.enum("BinarySensorType", True)
 
 CONF_AIR_FILTER_WARNING = "air_filter_warning"
+CONF_HLINK_CONNECTED = "hlink_connected"
 
 ICON_AIR_FILTER_WARNING = "mdi:air-filter"
 
 SENSOR_TYPES = {
     CONF_AIR_FILTER_WARNING: binary_sensor.binary_sensor_schema(
         icon=ICON_AIR_FILTER_WARNING,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+    ),
+    # H-Link watchdog: off when the AC has not replied for the climate's hlink_timeout
+    CONF_HLINK_CONNECTED: binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_CONNECTIVITY,
         entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
 }

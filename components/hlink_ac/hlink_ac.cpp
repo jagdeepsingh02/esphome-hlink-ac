@@ -142,6 +142,7 @@ HlinkRequest HlinkAc::make_fan_mode_request_() {
 }
 
 void HlinkAc::setup() {
+  this->hlink_watch_started_ms_ = this->current_time_ms();
   // Version must be bumped when the settings struct layout changes.
   constexpr uint32_t settings_version = 0x5E6C7A8D;
   // Previous layout (HlinkAcSettingsV1), migrated once so that the desired room target survives the update
@@ -249,6 +250,9 @@ void HlinkAc::dump_config() {
                     ? this->hlink_entity_status_.remote_control_lock.value() ? "ON" : "OFF"
                     : "N/A");
 #endif
+  ESP_LOGCONFIG(TAG, "  H-Link timeout: %lus, connected: %s",
+                static_cast<unsigned long>(this->hlink_timeout_ms_ / 1000),
+                this->hlink_connected_.has_value() ? (this->hlink_connected_.value() ? "YES" : "NO") : "N/A");
   if (this->current_temperature_offset_ != 0.0f) {
     ESP_LOGCONFIG(TAG, "  Current temperature offset: %.1f", this->current_temperature_offset_);
   }
@@ -780,6 +784,121 @@ void HlinkAc::update_compensation_pause_() {
   }
 }
 
+void HlinkAc::update_hlink_connection_() {
+  const uint32_t now = this->current_time_ms();
+  const uint32_t last = this->hlink_last_reply_ms_.value_or(this->hlink_watch_started_ms_);
+  const bool lost = hlink_link_lost(now, last, this->hlink_timeout_ms_);
+  const uint32_t silent_ms = now - last;
+  if (lost) {
+    if (this->hlink_connected_ != false) {
+      this->hlink_connected_ = false;
+      this->hlink_lost_logged_ms_ = now;
+      this->on_hlink_lost_(silent_ms);
+    } else if (now - this->hlink_lost_logged_ms_ >= HLINK_LOST_REMINDER_MS) {
+      this->hlink_lost_logged_ms_ = now;
+      ESP_LOGE(TAG, "H-Link: the AC is still not replying (silent for %lus)",
+               static_cast<unsigned long>(silent_ms / 1000));
+    }
+  } else if (this->hlink_last_reply_ms_.has_value() && this->hlink_connected_ != true) {
+    const bool was_lost = this->hlink_connected_ == false;
+    this->hlink_connected_ = true;
+    if (was_lost) {
+      this->on_hlink_restored_(silent_ms);
+    }
+#ifdef USE_BINARY_SENSOR
+    if (this->hlink_connected_sensor_ != nullptr) {
+      this->hlink_connected_sensor_->publish_state(true);
+    }
+#endif
+    this->publish_diagnostics_(true);
+  }
+}
+
+void HlinkAc::on_hlink_lost_(uint32_t silent_ms) {
+  ESP_LOGE(TAG, "H-Link: no reply from the AC for %lus, values shown as unknown until it answers again",
+           static_cast<unsigned long>(silent_ms / 1000));
+#ifdef USE_BINARY_SENSOR
+  if (this->hlink_connected_sensor_ != nullptr) {
+    this->hlink_connected_sensor_->publish_state(false);
+  }
+#endif
+  // Values read from the AC would otherwise stay frozen in Home Assistant
+#ifdef USE_SENSOR
+  this->update_sensor_state_(this->indoor_temperature_sensor_, NAN);
+  this->update_sensor_state_(this->outdoor_temperature_sensor_, NAN);
+  this->update_sensor_state_(this->ac_target_temperature_sensor_, NAN);
+#endif
+  // Only once a real state has been published (a climate published now would show the default mode, off)
+  if (this->hlink_entity_status_.has_minimal_hvac_status() && !std::isnan(this->current_temperature)) {
+    this->current_temperature = NAN;
+    this->publish_state();
+  }
+#ifdef USE_SWITCH
+  // The compensation keeps the AC off but can no longer switch it back on: do not try again until re-enabled
+  if (this->compensation_paused_ && this->compensation_power_off_switch_ != nullptr &&
+      this->compensation_power_off_switch_->state) {
+    ESP_LOGW(TAG, "H-Link lost while the compensation keeps the AC off: compensation power off disabled");
+    this->compensation_power_off_switch_->turn_off();
+  }
+#endif
+  this->publish_diagnostics_(true);
+}
+
+void HlinkAc::on_hlink_restored_(uint32_t silent_ms) {
+  ESP_LOGI(TAG, "H-Link: the AC replies again (was silent for at least %lus)",
+           static_cast<unsigned long>(silent_ms / 1000));
+}
+
+room_compensation::CompensationStateInputs HlinkAc::compensation_state_inputs_() const {
+  room_compensation::CompensationStateInputs in;
+  in.link_lost = this->hlink_connected_ == false;
+  in.paused = this->compensation_paused_;
+  in.has_status = this->hlink_entity_status_.power_state.has_value() && this->hlink_entity_status_.mode.has_value();
+  in.power_on = this->hlink_entity_status_.power_state.value_or(false);
+  in.mode = this->hlink_entity_status_.mode.value_or(climate::ClimateMode::CLIMATE_MODE_OFF);
+  in.eligible = this->is_compensation_eligible_();
+  in.room_missing = this->compensation_room_missing_since_ms_.has_value();
+  in.room_missing_too_long =
+      in.room_missing && room_compensation::room_missing_too_long(
+                             this->current_time_ms() - this->compensation_room_missing_since_ms_.value(),
+                             ROOM_COMPENSATION_ROOM_MISSING_GRACE_MS);
+  in.level = this->compensation_boost_;
+  return in;
+}
+
+void HlinkAc::publish_diagnostics_(bool force) {
+  const uint32_t now = this->current_time_ms();
+#ifdef USE_SENSOR
+  if (force || !this->diagnostics_counters_published_ ||
+      now - this->diagnostics_counters_published_ms_ >= DIAGNOSTICS_COUNTERS_PUBLISH_INTERVAL_MS) {
+    this->diagnostics_counters_published_ = true;
+    this->diagnostics_counters_published_ms_ = now;
+    this->update_sensor_state_(this->hlink_timeouts_sensor_, static_cast<float>(this->hlink_timeouts_));
+    this->update_sensor_state_(this->hlink_errors_sensor_, static_cast<float>(this->hlink_errors_));
+  }
+#endif
+  if (!force && now - this->diagnostics_state_published_ms_ < DIAGNOSTICS_STATE_PUBLISH_INTERVAL_MS) {
+    return;
+  }
+  this->diagnostics_state_published_ms_ = now;
+  if (!this->has_room_compensation_()) {
+    return;
+  }
+  const room_compensation::CompensationStateInputs in = this->compensation_state_inputs_();
+#ifdef USE_SENSOR
+  const bool active = !in.link_lost && (in.paused || in.eligible);
+  this->update_sensor_state_(this->compensation_level_sensor_, active ? static_cast<float>(in.level) : NAN);
+#endif
+#ifdef USE_TEXT_SENSOR
+  if (this->compensation_state_text_sensor_ != nullptr) {
+    const std::string text = room_compensation::compensation_state_text(in);
+    if (!this->compensation_state_text_sensor_->has_state() || this->compensation_state_text_sensor_->state != text) {
+      this->compensation_state_text_sensor_->publish_state(text);
+    }
+  }
+#endif
+}
+
 void HlinkAc::probe(const std::string &request) {
   probe::ProbeRequest parsed;
   std::string error;
@@ -936,6 +1055,9 @@ void HlinkAc::start_poll_cycle_(PollCycleDefinition def) {
  * 9. ACK_APPLIED_REQUEST - confirms successfully applied control request.
  */
 void HlinkAc::loop() {
+  this->update_hlink_connection_();
+  this->publish_diagnostics_(false);
+
   if (this->status_.state == INIT && this->can_send_next_frame_()) {
     PollCycleDefinition boot_definition{};
     boot_definition.features = {this->make_power_state_request_(), this->make_mode_request_(),
@@ -1047,6 +1169,7 @@ void HlinkAc::loop() {
 
   // Reset status if we reached timeout deadline
   if (this->status_.state != IDLE && this->reached_timeout_threshold_()) {
+    this->hlink_timeouts_++;
     ESP_LOGW(TAG, "Reached global timeout threshold while performing [%s] state action.",
              this->status_.state == REQUEST_NEXT_STATUS_FEATURE  ? "REQUEST_NEXT_STATUS_FEATURE"
              : this->status_.state == READ_FEATURE_RESPONSE      ? "READ_FEATURE_RESPONSE"
@@ -1141,6 +1264,13 @@ bool HlinkAc::handle_hlink_request_response_(const HlinkRequest &request, const 
   if (response.status == HlinkResponseFrame::Status::NOTHING ||
       response.status == HlinkResponseFrame::Status::PARTIAL) {
     return false;
+  }
+  if (response.status == HlinkResponseFrame::Status::OK || response.status == HlinkResponseFrame::Status::NG) {
+    // OK and NG both prove that the AC is listening
+    this->hlink_last_reply_ms_ = this->current_time_ms();
+  }
+  if (response.status == HlinkResponseFrame::Status::NG || response.status == HlinkResponseFrame::Status::INVALID) {
+    this->hlink_errors_++;
   }
   switch (response.status) {
     case HlinkResponseFrame::Status::OK:
@@ -1479,19 +1609,28 @@ void HlinkAc::control(const esphome::climate::ClimateCall &call) {
         power_state = 0x0000;
         break;
     }
-    this->enqueue_request_(
-        HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, power_state));
-    this->enqueue_request_(HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::MODE, h_link_mode),
-                           [this, power_state, mode](const HlinkResponseFrame &response) {
-                             this->hlink_entity_status_.power_state = power_state;
-                             this->hlink_entity_status_.mode = mode;
-                             this->mode = mode;
-                             if (!power_state) {
-                               this->hlink_entity_status_.target_temperature = NAN;
-                               this->target_temperature = NAN;
-                             }
-                             this->publish_state();
-                           });
+    auto on_applied = [this, power_state, mode](const HlinkResponseFrame &response) {
+      this->hlink_entity_status_.power_state = power_state;
+      this->hlink_entity_status_.mode = mode;
+      this->mode = mode;
+      if (!power_state) {
+        this->hlink_entity_status_.target_temperature = NAN;
+        this->target_temperature = NAN;
+      }
+      this->publish_state();
+    };
+    if (power_state) {
+      this->enqueue_request_(
+          HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, power_state));
+      this->enqueue_request_(
+          HlinkRequestFrame::with_uint16(HlinkRequestFrame::Type::ST, FeatureType::MODE, h_link_mode), on_applied);
+    } else {
+      // Switching off sends only the power state: the AC keeps its mode, so the unit's own button or the IR remote
+      // switches it back on in that mode (writing a mode here used to leave every AC in AUTO).
+      this->enqueue_request_(
+          HlinkRequestFrame::with_uint8(HlinkRequestFrame::Type::ST, FeatureType::POWER_STATE, power_state),
+          on_applied);
+    }
     if (power_state && this->remember_target_temperatures_ &&
         (!this->hlink_entity_status_.power_state.value_or(false) ||
          this->hlink_entity_status_.mode.value_or(esphome::climate::ClimateMode::CLIMATE_MODE_OFF) != mode) &&
@@ -1801,6 +1940,15 @@ void HlinkAc::set_sensor(SensorType type, sensor::Sensor *s) {
     case SensorType::AC_TARGET_TEMPERATURE:
       this->ac_target_temperature_sensor_ = s;
       break;
+    case SensorType::HLINK_TIMEOUTS:
+      this->hlink_timeouts_sensor_ = s;
+      break;
+    case SensorType::HLINK_ERRORS:
+      this->hlink_errors_sensor_ = s;
+      break;
+    case SensorType::COMPENSATION_LEVEL:
+      this->compensation_level_sensor_ = s;
+      break;
     case SensorType::INDOOR_TEMPERATURE:
       this->indoor_temperature_sensor_ = s;
       if (this->raw_indoor_temperature_.has_value()) {
@@ -1839,6 +1987,9 @@ void HlinkAc::set_binary_sensor(BinarySensorType type, binary_sensor::BinarySens
       this->air_filter_warning_sensor_ = bs;
       this->status_.polling_features.push_back(this->make_air_filter_warning_request_());
       break;
+    case BinarySensorType::HLINK_CONNECTED:
+      this->hlink_connected_sensor_ = bs;
+      break;
     default:
       break;
   }
@@ -1861,6 +2012,9 @@ void HlinkAc::set_text_sensor(TextSensorType type, text_sensor::TextSensor *text
       break;
     case TextSensorType::PROBE:
       this->probe_text_sensor_ = text_sensor;
+      break;
+    case TextSensorType::COMPENSATION_STATE:
+      this->compensation_state_text_sensor_ = text_sensor;
       break;
     default:
       break;

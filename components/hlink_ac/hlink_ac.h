@@ -191,7 +191,80 @@ inline void snapshot_fill_missing(AcSettingsSnapshot &before, const AcSettingsSn
   }
 }
 
+// What the compensation is doing, shown in Home Assistant (text sensor "Compensation State").
+struct CompensationStateInputs {
+  bool link_lost{false};
+  bool paused{false};
+  bool has_status{false};  // power state and mode read from the AC at least once
+  bool power_on{false};
+  climate::ClimateMode mode{climate::ClimateMode::CLIMATE_MODE_OFF};
+  bool eligible{false};  // plain HEAT or COOL with an absolute target
+  bool room_missing{false};
+  bool room_missing_too_long{false};
+  int8_t level{0};
+};
+
+inline const char *mode_name(climate::ClimateMode mode) {
+  switch (mode) {
+    case climate::ClimateMode::CLIMATE_MODE_HEAT:
+      return "HEAT";
+    case climate::ClimateMode::CLIMATE_MODE_COOL:
+      return "COOL";
+    case climate::ClimateMode::CLIMATE_MODE_HEAT_COOL:
+    case climate::ClimateMode::CLIMATE_MODE_AUTO:
+      return "AUTO";
+    case climate::ClimateMode::CLIMATE_MODE_DRY:
+      return "DRY";
+    case climate::ClimateMode::CLIMATE_MODE_FAN_ONLY:
+      return "FAN";
+    default:
+      return "OFF";
+  }
+}
+
+inline std::string compensation_state_text(const CompensationStateInputs &in) {
+  if (in.link_lost) {
+    return "H-Link lost";
+  }
+  if (in.paused) {
+    return "paused (AC off)";
+  }
+  if (!in.has_status) {
+    return "starting";
+  }
+  if (!in.power_on) {
+    return "inactive (AC off)";
+  }
+  if (!in.eligible) {
+    if (in.mode == climate::ClimateMode::CLIMATE_MODE_HEAT || in.mode == climate::ClimateMode::CLIMATE_MODE_COOL) {
+      return "inactive (away)";
+    }
+    return std::string("inactive (mode ") + mode_name(in.mode) + ")";
+  }
+  if (in.room_missing) {
+    return in.room_missing_too_long ? "no room temperature (desired target sent)" : "waiting for room temperature";
+  }
+  if (in.level > 0) {
+    return "boost +" + std::to_string(in.level);
+  }
+  return in.level < 0 ? "stop" : "normal";
+}
+
 }  // namespace room_compensation
+
+// H-Link watchdog: the AC is considered silent when no reply (OK or NG) arrived for the timeout. Before the first reply
+// the time is counted from boot.
+constexpr uint32_t HLINK_DEFAULT_TIMEOUT_MS = 120000;
+// While the AC stays silent the error is logged again this often
+constexpr uint32_t HLINK_LOST_REMINDER_MS = 600000;
+// Diagnostic counters (timeouts, errors) are published at most this often
+constexpr uint32_t DIAGNOSTICS_COUNTERS_PUBLISH_INTERVAL_MS = 60000;
+// Compensation level and state are refreshed at most this often
+constexpr uint32_t DIAGNOSTICS_STATE_PUBLISH_INTERVAL_MS = 1000;
+
+inline bool hlink_link_lost(uint32_t now_ms, uint32_t last_reply_ms, uint32_t timeout_ms) {
+  return now_ms - last_reply_ms >= timeout_ms;
+}
 
 // Register probe: reads of arbitrary H-Link addresses, sent only while the bus is idle (debugging aid).
 namespace probe {
@@ -607,6 +680,12 @@ enum class SensorType {
   INDOOR_TEMPERATURE = 1,
   // Target temperature actually set on the AC over H-Link (shifted by the room compensation, if enabled)
   AC_TARGET_TEMPERATURE = 2,
+  // Requests the AC did not answer, since boot
+  HLINK_TIMEOUTS = 3,
+  // NG and invalid replies, since boot
+  HLINK_ERRORS = 4,
+  // Room compensation level: -1 stop, 0 normal, +1.. boost (unknown when the compensation is inactive)
+  COMPENSATION_LEVEL = 5,
   // Used to count the number of sensors in the enum
   COUNT,
 };
@@ -614,6 +693,8 @@ enum class SensorType {
 #ifdef USE_BINARY_SENSOR
 enum class BinarySensorType {
   AIR_FILTER_WARNING = 0,
+  // H-Link watchdog: off when the AC has not replied for hlink_timeout
+  HLINK_CONNECTED = 1,
   COUNT,
 };
 #endif
@@ -622,6 +703,8 @@ enum class TextSensorType {
   MODEL_NAME,
   // Results of the register probe
   PROBE,
+  // What the room compensation is doing ("normal", "stop", "paused (AC off)", "H-Link lost", ...)
+  COMPENSATION_STATE,
   COUNT,
 };
 #endif
@@ -689,6 +772,13 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
  protected:
   switch_::Switch *remote_lock_switch_{nullptr};
   switch_::Switch *beeper_switch_{nullptr};
+
+ public:
+  // Turned off by the watchdog when the H-Link is lost while the compensation keeps the AC off
+  void set_compensation_power_off_switch(switch_::Switch *sw) { this->compensation_power_off_switch_ = sw; }
+
+ protected:
+  switch_::Switch *compensation_power_off_switch_{nullptr};
 #endif
 #ifdef USE_SENSOR
  public:
@@ -699,6 +789,9 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   sensor::Sensor *indoor_temperature_sensor_{nullptr};
   sensor::Sensor *outdoor_temperature_sensor_{nullptr};
   sensor::Sensor *ac_target_temperature_sensor_{nullptr};
+  sensor::Sensor *hlink_timeouts_sensor_{nullptr};
+  sensor::Sensor *hlink_errors_sensor_{nullptr};
+  sensor::Sensor *compensation_level_sensor_{nullptr};
 
  public:
   void set_room_temperature_sensor(sensor::Sensor *sensor, float max_offset, int max_boost, float boost_threshold,
@@ -713,6 +806,7 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
 
  protected:
   binary_sensor::BinarySensor *air_filter_warning_sensor_{nullptr};
+  binary_sensor::BinarySensor *hlink_connected_sensor_{nullptr};
 #endif
 #ifdef USE_TEXT_SENSOR
  public:
@@ -728,6 +822,7 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   text_sensor::TextSensor *model_name_text_sensor_{nullptr};
   text_sensor::TextSensor *debug_discovery_text_sensor_{nullptr};
   text_sensor::TextSensor *probe_text_sensor_{nullptr};
+  text_sensor::TextSensor *compensation_state_text_sensor_{nullptr};
 #endif
  public:
   HlinkAc();
@@ -766,6 +861,12 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
   void set_compensation_power_off(float power_off_threshold, float power_on_threshold, uint32_t power_off_delay_ms,
                                   uint32_t power_off_min_time_ms, bool placeholder);
   bool is_compensation_paused() const { return this->compensation_paused_; }
+  // H-Link watchdog: time without any reply after which the AC is reported as silent
+  void set_hlink_timeout(uint32_t timeout_ms) { this->hlink_timeout_ms_ = timeout_ms; }
+  // Unset until the first reply or the first timeout
+  optional<bool> is_hlink_connected() const { return this->hlink_connected_; }
+  uint32_t get_hlink_timeouts() const { return this->hlink_timeouts_; }
+  uint32_t get_hlink_errors() const { return this->hlink_errors_; }
 
  protected:
   ComponentStatus status_ = ComponentStatus();
@@ -838,6 +939,23 @@ class HlinkAc : public Component, public uart::UARTDevice, public climate::Clima
     return mode == climate::ClimateMode::CLIMATE_MODE_COOL ? ROOM_COMPENSATION_PLACEHOLDER_COOL
                                                            : ROOM_COMPENSATION_PLACEHOLDER_HEAT;
   }
+  // ----- H-Link watchdog and diagnostics -----
+  uint32_t hlink_timeout_ms_{HLINK_DEFAULT_TIMEOUT_MS};
+  // Time of boot (setup) and of the last OK/NG reply
+  uint32_t hlink_watch_started_ms_{0};
+  optional<uint32_t> hlink_last_reply_ms_;
+  optional<bool> hlink_connected_;
+  uint32_t hlink_lost_logged_ms_{0};
+  uint32_t hlink_timeouts_{0};
+  uint32_t hlink_errors_{0};
+  uint32_t diagnostics_counters_published_ms_{0};
+  uint32_t diagnostics_state_published_ms_{0};
+  bool diagnostics_counters_published_{false};
+  void update_hlink_connection_();
+  void on_hlink_lost_(uint32_t silent_ms);
+  void on_hlink_restored_(uint32_t silent_ms);
+  void publish_diagnostics_(bool force);
+  room_compensation::CompensationStateInputs compensation_state_inputs_() const;
   // ----- Register probe -----
   std::vector<uint16_t> probe_addresses_;
   size_t probe_index_{0};
